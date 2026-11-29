@@ -92,6 +92,7 @@ guides appear under each audience they serve, linking to one canonical page.
 - [Requested walltime](reference/requested_walltime.md)
 - [Bundle format](reference/bundle_format.md)
 - [L2M](reference/l2m.md): configuration, files and runs
+- [L2M-meta](reference/l2m_meta.md): one L2M model for every dataset of up to 45 features and 8 classes
 - [Datasets](reference/datasets/README.md): one page per dataset
 - [Evaluation dataframes](reference/evaluation_dataframes.md)
 - [Evaluation performance plots](reference/evaluation_plots.md)
