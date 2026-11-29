@@ -259,6 +259,34 @@ The vendored `upstream/` code is unchanged; the new steps and loops live in
 | `conf/scripts/pretrain_model/l2m_meta/config.yaml`, `conf/scripts/train_method/l2m_meta/config.yaml` | Stage configs |
 | `test/src/afa_discriminative/test_l2m_meta.py`, `test/config/test_l2m_meta_config.py` | Tests |
 
+## Tests
+
+`test/src/afa_discriminative/test_l2m_meta.py` (19 tests) and
+`test/config/test_l2m_meta_config.py` (6) check, on CPU:
+
+- padding: each dataset feature and class lands in its placement's slot,
+  padded slots hold 0 with `r` = 0, for `fixed` and `average`;
+- actions map slots back to dataset features and never choose a padded slot,
+  even when the policy scores padding highest; predictions cover the
+  dataset's classes and sum to 1; the method survives its bundle;
+- datasets wider than the slots are rejected, at the check and in training;
+- absent-class masking, the true class kept in the loss, finite losses;
+- variable and scattered prior tasks: shapes, `r` constant over rows, 0 on
+  padding, reproducible from the seed;
+- one backward pass per level gives the single backward pass's gradient;
+  two accumulated micro-batches give the mean of their gradients;
+- pretraining is identical for two different dataset bundles; curriculum
+  stages write their checkpoints and a frozen embedder stays unchanged;
+  training changes no parameter;
+- the configs resolve the same pretraining values for every dataset key and
+  mirror `configs/meta_l2m.yaml`.
+
+The existing L2M tests pass unchanged. A CPU smoke run of the pipeline
+(`smoke_test=true`, `execution_file=workflow/profiles/execution/cpu.yaml`,
+`methods=[l2m_meta]`, `datasets=[cube]`, realization 0) ran every stage with
+the real 45 × 8 architecture; a second run reused that pretrained bundle,
+copied as above, for `metabric` without a `pretrain_model` job.
+
 ## Open questions
 
 1. **Policy phase in pretraining.** The policy is trained in the
