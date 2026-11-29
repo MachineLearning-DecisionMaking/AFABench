@@ -4,9 +4,20 @@ Tasks from the TabICL v1 task prior, in the layout of upstream's sampler.
 The prior (the vendored `tabicl_v1_prior` package) generates a whole
 classification dataset per call: features and labels. `TabICLTaskSampler`
 replaces `RealDataSampler`'s task generator with it and inherits its
-masking helpers, which the vendored training steps call. Every task has
-exactly the model's feature count and class count; the prior is asked for
-them, and each dataset is checked and redrawn if it does not match.
+masking helpers, which the vendored training steps call. By default every
+task has exactly the model's feature count and class count; the prior is
+asked for them, and each dataset is checked and redrawn if it does not
+match.
+
+With `fixed_n_features=False` or `fixed_n_classes=False` (the `l2m_meta`
+variant, ported from the thesis repository's `meta-l2m-padding` branch) a
+task has 1 to `n_features` real features and the prior's own class count,
+and datasets with more classes than the model has class slots are
+rejected. The real features are zero-padded to `n_features` columns whose
+`r` is 0, so the policy can never acquire a padded column. They fill the
+first columns, and class `c` the `c`-th one-hot slot, unless
+`scatter_features` and `scatter_classes` place them at a random subset of
+the columns and slots per task.
 
 The prior draws from the global `random`, numpy and torch generators, so
 every batch is generated under its own seed (`seeded_generators`). A batch's
@@ -67,6 +78,8 @@ log = logging.getLogger(__name__)
 
 type TaskFeatures = Float[Tensor, "rows features"]
 type TaskLabels = Float[Tensor, "rows label_dim"]
+# 1 on the columns that hold a real feature, 0 on padded ones.
+type TaskRecorded = Float[Tensor, "rows features"]
 
 # The sub-priors' mixtures of the TabICL v1 data loader (`generate_one_batch`
 # and the `prior_bag_plus_tree` and `tree_only` variants of its generate
@@ -91,15 +104,18 @@ _TREE_MODEL_THREADS = 1
 _INVALID_LABEL = -100
 # Redraws per task before giving up; about a fifth of the draws are rejected.
 _MAX_DRAWS_PER_TASK = 100
+# The class count of a binary label column.
+BINARY_CLASSES = 2
 
 
 class TabICLTaskSampler(RealDataSampler):
     """
     Upstream's task sampler with the TabICL v1 prior as the task generator.
 
-    Tasks are fully observed (`r` is 1): the prior has no missing values, and
-    the context set is fully observed at evaluation. `RealDataSampler`
-    simulates missingness on its pool's features instead.
+    Tasks are fully observed (`r` is 1 on every real feature): the prior has
+    no missing values, and the context set is fully observed at evaluation.
+    `RealDataSampler` simulates missingness on its pool's features instead.
+    With a variable feature count, `r` is 0 on the padded columns.
     """
 
     def __init__(
@@ -109,6 +125,10 @@ class TabICLTaskSampler(RealDataSampler):
         n_classes: int,
         label_dim: int,
         prior_type: TabICLPriorType = TabICLPriorType.prior_bag,
+        fixed_n_features: bool = True,
+        fixed_n_classes: bool = True,
+        scatter_features: bool = False,
+        scatter_classes: bool = False,
     ) -> None:
         _check_prior_shape(
             n_features=n_features, n_classes=n_classes, label_dim=label_dim
@@ -124,8 +144,34 @@ class TabICLTaskSampler(RealDataSampler):
         self.n_features: int = n_features
         self.n_classes: int = n_classes
         self.prior_type: TabICLPriorType = prior_type
-        self.prior: BagPrior = _build_prior(n_features, n_classes, prior_type)
+        self.fixed_n_features: bool = fixed_n_features
+        self.fixed_n_classes: bool = fixed_n_classes
+        self.scatter_features: bool = scatter_features
+        # A binary label column has no slots to scatter over.
+        self.scatter_classes: bool = scatter_classes and label_dim > 1
+        # The thesis repository's `_build_prior` asks for one feature more
+        # than the model's width when the count varies: the adapter draws
+        # the used count with an exclusive upper bound, so 1..n_features
+        # are all reachable.
+        self.prior_n_features: int = n_features + (
+            0 if fixed_n_features else 1
+        )
+        self.prior: BagPrior = _build_prior(
+            n_features,
+            n_classes,
+            prior_type,
+            fixed_n_features=fixed_n_features,
+            fixed_n_classes=fixed_n_classes,
+        )
         self.rejections: Counter[str] = Counter()
+        # Datasets the prior returned, and those a task kept.
+        self.n_drawn: int = 0
+        self.n_accepted: int = 0
+
+    @property
+    def pads(self) -> bool:
+        """Whether tasks can have fewer features or classes than the model."""
+        return not (self.fixed_n_features and self.fixed_n_classes)
 
     def draw_task(
         self, n_rows: int, n_context: int
@@ -179,6 +225,97 @@ class TabICLTaskSampler(RealDataSampler):
         one_hot = F.one_hot(labels.long(), self.n_classes).float()
         return one_hot[:, 1:] if self.dim_y == 1 else one_hot
 
+    def draw_padded_task(
+        self, n_rows: int, n_context: int
+    ) -> tuple[TaskFeatures, TaskRecorded, TaskLabels]:
+        """
+        Draw one dataset of up to the model's features and classes.
+
+        The rejection rules, their order and the placement of features and
+        classes are those of `TabICLv1PriorSampler._draw_group` in the
+        thesis repository's `meta-l2m-padding` branch, with one dataset per
+        prior call (its `prior_group_size: 1`).
+        """
+        for _ in range(_MAX_DRAWS_PER_TASK):
+            try:
+                features, labels, _ = self.prior.get_batch(
+                    batch_size=1,
+                    n_samples=n_rows,
+                    num_features=self.prior_n_features,
+                    device=torch.device("cpu"),
+                    single_eval_pos=n_context,
+                )
+            except (AssertionError, ValueError):
+                self.rejections["failed"] += 1
+                continue
+            self.n_drawn += 1
+            features, labels = features[:, 0], labels[:, 0]
+            reason = self._padded_rejection_reason(features, labels)
+            if reason is not None:
+                self.rejections[reason] += 1
+                continue
+            self.n_accepted += 1
+            return self._pad(features, labels, n_rows)
+        msg = (
+            f"No valid dataset after {_MAX_DRAWS_PER_TASK} draws from the "
+            f"TabICL v1 prior; rejections: {dict(self.rejections)}"
+        )
+        raise RuntimeError(msg)
+
+    def _padded_rejection_reason(
+        self, features: Tensor, labels: Tensor
+    ) -> str | None:
+        if (
+            (labels == _INVALID_LABEL).any()
+            or not features.isfinite().all()
+            or not labels.isfinite().all()
+        ):
+            return "invalid"
+        n_classes = int(labels.max().item()) + 1
+        if self.dim_y == 1 and n_classes != BINARY_CLASSES:
+            return "not_binary"
+        if self.dim_y > 1 and n_classes > self.dim_y:
+            return "too_many_classes"
+        # A fixed class count must also leave no class id empty.
+        if self.fixed_n_classes and (
+            n_classes != self.n_classes
+            or torch.unique(labels).numel() != self.n_classes
+        ):
+            return "fewer_classes"
+        n_real = features.shape[1]
+        if n_real > self.n_features:
+            msg = (
+                f"The prior returned {n_real} features, more than "
+                f"n_features={self.n_features}"
+            )
+            raise RuntimeError(msg)
+        if self.fixed_n_features and n_real != self.n_features:
+            return "wrong_features"
+        return None
+
+    def _pad(
+        self, features: Tensor, labels: Tensor, n_rows: int
+    ) -> tuple[TaskFeatures, TaskRecorded, TaskLabels]:
+        # torch.randperm draws from the CPU generator, which `sample` seeds,
+        # so seeded tasks stay reproducible with scattering.
+        n_real = features.shape[1]
+        columns = (
+            torch.randperm(self.n_features)[:n_real]
+            if self.scatter_features
+            else torch.arange(n_real)
+        )
+        padded = torch.zeros(n_rows, self.n_features)
+        padded[:, columns] = features
+        recorded = torch.zeros(n_rows, self.n_features)
+        recorded[:, columns] = 1.0
+        if self.dim_y == 1:
+            return padded, recorded, labels.unsqueeze(-1).float()
+        class_ids = labels.long()
+        if self.scatter_classes:
+            n_classes = int(labels.max().item()) + 1
+            class_ids = torch.randperm(self.dim_y)[:n_classes][class_ids]
+        return padded, recorded, F.one_hot(class_ids, self.dim_y).float()
+
     @override
     def sample(
         self,
@@ -211,16 +348,26 @@ class TabICLTaskSampler(RealDataSampler):
             max_num_points - num_ctx if num_tar is None else num_tar
         )
         with seeded_generators(seed):
-            tasks = [
-                self.draw_task(n_rows, num_ctx) for _ in range(batch_size)
-            ]
-            x = torch.stack([features for features, _ in tasks]).to(device)
-            y = torch.stack([labels for _, labels in tasks]).to(device)
+            if self.pads:
+                padded_tasks = [
+                    self.draw_padded_task(n_rows, num_ctx)
+                    for _ in range(batch_size)
+                ]
+                x = torch.stack([task[0] for task in padded_tasks]).to(device)
+                r = torch.stack([task[1] for task in padded_tasks]).to(device)
+                y = torch.stack([task[2] for task in padded_tasks]).to(device)
+            else:
+                tasks = [
+                    self.draw_task(n_rows, num_ctx) for _ in range(batch_size)
+                ]
+                x = torch.stack([features for features, _ in tasks]).to(device)
+                y = torch.stack([labels for _, labels in tasks]).to(device)
+                r = torch.ones_like(x)
             mask = torch.ones_like(x)
             mask[:, num_ctx:] = self._generate_missingness(
                 x[:, num_ctx:], num_observed=num_observed
             )
-        batch = {"x": x, "y": y, "mask": mask, "r": torch.ones_like(x)}
+        batch = {"x": x, "y": y, "mask": mask, "r": r}
         for name, values in list(batch.items()):
             batch[f"{name}c"] = values[:, :num_ctx]
             batch[f"{name}t"] = values[:, num_ctx:]
@@ -258,32 +405,44 @@ def _limit_tree_model_threads() -> None:
 
 
 def _build_prior(
-    n_features: int, n_classes: int, prior_type: TabICLPriorType
+    n_features: int,
+    n_classes: int,
+    prior_type: TabICLPriorType,
+    *,
+    fixed_n_features: bool = True,
+    fixed_n_classes: bool = True,
 ) -> BagPrior:
     """
     Build the `prior_type` mixture of TabICL v1's `generate_one_batch`.
 
-    Padding is off: every dataset has exactly `n_features` features, which
-    the vendored `fixed` feature sampler and `fixed_num_classes` option
-    (the two `L2M CHANGE` edits of the prior) request. Only the sub-priors
-    of the mixture are built.
+    Padding is off. By default every dataset has exactly `n_features`
+    features and `n_classes` classes, which the vendored `fixed` feature
+    sampler and `fixed_num_classes` option (the two `L2M CHANGE` edits of
+    the prior) request. Without `fixed_n_features` the prior's own uniform
+    feature sampler draws 1..`n_features` (it is asked for one more,
+    because its upper bound is exclusive), and without `fixed_n_classes`
+    it draws its own class count. Only the sub-priors of the mixture are
+    built.
     """
+    prior_n_features = n_features + (0 if fixed_n_features else 1)
     config: dict[str, Any] = cast(
         "dict[str, Any]",
-        get_prior_config(mlp_prior_type="tabiclv1", max_features=n_features),
+        get_prior_config(
+            mlp_prior_type="tabiclv1", max_features=prior_n_features
+        ),
     )["prior"]
-    config["num_features"] = n_features
-    classification: dict[str, Any] = {
-        **config["classification"],
-        "num_features_sampler": "fixed",
-        "fixed_num_classes": n_classes,
-    }
+    config["num_features"] = prior_n_features
+    classification: dict[str, Any] = dict(config["classification"])
+    if fixed_n_features:
+        classification["num_features_sampler"] = "fixed"
+    if fixed_n_classes:
+        classification["fixed_num_classes"] = n_classes
     weights = _PRIOR_WEIGHTS[prior_type]
     base_priors: dict[str, Any] = {}
     for name in weights:
         base_priors[name] = ClassificationAdapterPrior(
             _sub_prior(name, config),
-            num_features=n_features,
+            num_features=prior_n_features,
             padding=False,
             **classification,
         )
