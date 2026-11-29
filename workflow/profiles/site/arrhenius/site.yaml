@@ -59,6 +59,12 @@ walltime:
             cube: 12
             miniboone_subset: 8
             metabric: 8
+        l2m_meta:
+          # Not measured. Both phases (classifier and policy) run in this
+          # one job, which cannot resume after a time limit, so it asks for
+          # the partitions' limit of 3 days. Pretrained once, on cube; the
+          # other datasets reuse the bundle (docs/reference/l2m_meta.md).
+          default_hours: 72
 
 # CPU nodes are x86_64 and GPU nodes aarch64 (GH200), so each allocation
 # names the venv of its nodes' architecture, which `uv run just build-venvs` builds and

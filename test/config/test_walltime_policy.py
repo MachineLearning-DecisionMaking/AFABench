@@ -35,6 +35,7 @@ def test_arrhenius_l2m_training_limit_is_dataset_specific() -> None:
             "l2m",
             "l2m_synth",
             "l2m_better_synth",
+            "l2m_meta",
         },
         datasets={"miniboone_subset", "metabric", "cube"},
     )
@@ -48,6 +49,37 @@ def test_arrhenius_l2m_training_limit_is_dataset_specific() -> None:
     assert walltime.minutes("pretrain_model", "l2m", "metabric") == 480
 
 
+def test_arrhenius_l2m_meta_pretraining_asks_for_the_partition_limit() -> None:
+    site_path = (
+        Path(__file__).resolve().parents[2]
+        / "workflow/profiles/site/arrhenius/site.yaml"
+    )
+    site = yaml.safe_load(site_path.read_text())
+    walltime = WalltimePolicy(
+        site["walltime"],
+        methods={
+            "l2m",
+            "l2m_synth",
+            "l2m_better_synth",
+            "l2m_meta",
+            "random_dummy",
+        },
+        pretrained_models={"l2m", "l2m_synth", "l2m_better_synth", "l2m_meta"},
+        datasets={"miniboone_subset", "metabric", "cube"},
+    )
+
+    # Both phases in one job that cannot resume: the 3-day limit.
+    assert walltime.minutes("pretrain_model", "l2m_meta", "cube") == 72 * 60
+    # Its other stages, and the random policy, keep the site default.
+    for rule, name in (
+        ("train_method", "l2m_meta"),
+        ("eval_method", "l2m_meta"),
+        ("train_method", "random_dummy"),
+        ("eval_method", "random_dummy"),
+    ):
+        assert walltime.minutes(rule, name, "cube") == 4 * 60
+
+
 def test_arrhenius_l2m_runs_start_from_the_limits_of_l2m() -> None:
     site_path = (
         Path(__file__).resolve().parents[2]
@@ -58,7 +90,7 @@ def test_arrhenius_l2m_runs_start_from_the_limits_of_l2m() -> None:
     walltime = WalltimePolicy(
         site["walltime"],
         methods=runs,
-        pretrained_models=runs,
+        pretrained_models={*runs, "l2m_meta"},
         datasets={"miniboone_subset", "metabric", "cube"},
     )
 
