@@ -196,6 +196,142 @@ arguments (`workflow/src/contract_arguments.py`), for example:
 uv run python scripts/pretrain_model/l2m_meta.py train_dataset_bundle_path=<train.bundle> val_dataset_bundle_path=<val.bundle> classifier_bundle_path=<classifier.bundle> save_path=<model.bundle> initializer=cold unmasker=direct dataset_key=cube device=cuda seed=0
 ```
 
+## Running on Arrhenius: cube first, then copy
+
+`l2m_meta` against the random policy (`random_dummy`) only, with
+`_arrhenius_test_run/run.sh` (pipeline profile `l2m_comparison`, site
+profile `arrhenius`, realization 0). Run every command from the checkout
+root on the login node, in `tmux`. `METHODS` must be the same in every step,
+because the merge and plot jobs build their tables from it.
+`--no-soft-budget` keeps the random policy in the hard-budget setting, the
+only one `l2m_meta` has.
+
+### 0. Before the first job
+
+1. **The checkout must be on `l2m-meta`.** The branch exists only locally
+   until it is pushed; `git log -1 --oneline` on the cluster must show its
+   last commit.
+2. **Accounts and venvs.** `workflow/profiles/site/arrhenius/site.yaml` names
+   the accounts `naiss2026-4-1737-cpu`/`-gpu` and a CPU venv
+   `.venv-x86_64`. If they are still not yours
+   (`_arrhenius_test_run/venv_build_notes.md`, section 2), every job fails
+   at `sbatch` or the launcher refuses to submit. Fix them first. The CPU
+   jobs here are dataset generation, the external classifier, the
+   `l2m_meta` training stage, the random policy's training and evaluation,
+   and the merge and plot jobs.
+3. **Walltime of the pretraining job.** `site.yaml` has no rule for
+   `l2m_meta`, so the job gets the site's 4 hours, and it cannot resume
+   after a time limit. Add under `walltime.rules.pretrain_model.pretrained_models`:
+
+   ```yaml
+           l2m_meta:
+             # Both phases in one job, no resumption. Not measured.
+             default_hours: 72 # the partitions' limit
+   ```
+
+4. **Steps of the first run.** `n_steps` and `policy_n_steps` are 100,000
+   placeholders. Set them in `workflow/conf/pretrain_mappings/all.yaml`:
+
+   ```yaml
+     l2m_meta:
+       pretrain_script_name: "l2m_meta"
+       pretrain_params: ["n_steps=20000", "policy_n_steps=10000"]
+   ```
+
+   No step time on a GPU has been measured. The CPU smoke run (2 tasks of 64
+   rows, one micro-batch) took about 40 s per phase-1 step and 3 minutes per
+   phase-2 step, which says nothing about a GH200. Phase 2 keeps the graph of
+   all 45 acquisitions of 16 tasks of 1024 rows for one backward pass, which
+   may not fit in GPU memory. To find both out cheaply, run step 1 first with
+   `["n_steps=1000", "policy_n_steps=400"]`: the log shows a phase-1 line every
+   500 steps and a phase-2 line every 200, and their timestamps give the step
+   times. Then set the steps for the real run and a walltime from them; a
+   change of `pretrain_params` reruns the pretraining and everything after it.
+
+### 1. Cube: pretrain, train, evaluate
+
+```shell
+METHODS=l2m_meta,random_dummy DATASETS=cube bash _arrhenius_test_run/run.sh --no-soft-budget -n
+METHODS=l2m_meta,random_dummy DATASETS=cube bash _arrhenius_test_run/run.sh --no-soft-budget
+```
+
+The plan has 34 jobs: dataset generation, the external classifier, one
+`pretrain_model` (GPU), four `train_method` (one `l2m_meta`, three random
+policy), six evaluations (hard budgets 3, 5 and 10 for each method),
+transformations, merge and plots. The pretraining log is
+`logs/hydra/outputs/<date>/<time>/l2m_meta.log`; its lines read
+`L2M meta classifier step N: ...` and `L2M meta policy step N: ...` with
+`train_loss`, `val_loss`, `grad_norm`, `lr` and `prior_rejected_fraction`.
+
+### 2. Datasets and classifiers of the other datasets
+
+Any time, also while step 1 runs:
+
+```shell
+OTHERS=actg,bank_marketing,ckd,cube_without_noise,cube_nonuniform_costs,diabetes,metabric,miniboone_subset,physionet_challenge_2012
+METHODS=l2m_meta,random_dummy DATASETS=$OTHERS bash _arrhenius_test_run/run.sh --no-soft-budget --target all_train_classifiers
+```
+
+`actg` is downloaded from the UCI repository by its dataset-generation job,
+which needs internet on the node.
+
+### 3. Copy the pretrained model
+
+Only after the cube `pretrain_model` job has finished (`squeue -u $USER`
+no longer lists it, and `model.bundle/manifest.json` and
+`model.job_record.json` exist in the source folder) and after step 2 has
+finished, so that the copies are newer than the datasets and classifiers:
+
+```shell
+root=output/production/pretrained_models/initializer-cold/l2m_meta
+source="$root/dataset-cube+realization_index-0/pretrain_seed-0"
+ls "$source/model.bundle/manifest.json" "$source/model.job_record.json"
+for key in actg bank_marketing ckd cube_without_noise cube_nonuniform_costs diabetes metabric miniboone_subset physionet_challenge_2012; do
+    target="$root/dataset-$key+realization_index-0/pretrain_seed-0"
+    mkdir -p "$target"
+    cp -r "$source/." "$target/"
+done
+```
+
+Source: `<root>/dataset-cube+realization_index-0/pretrain_seed-0/{model.bundle,model.job_record.json}`.
+Destination for each key:
+`<root>/dataset-<key>+realization_index-0/pretrain_seed-0/{model.bundle,model.job_record.json}`.
+Use `cp -r`, not `cp -a`: preserved times would make the copies older than
+the datasets of step 2, and Snakemake would pretrain again.
+
+### 4. Check the plan, then evaluate everywhere
+
+```shell
+ALL=cube,$OTHERS
+METHODS=l2m_meta,random_dummy DATASETS=$ALL bash _arrhenius_test_run/run.sh --no-soft-budget -n
+```
+
+The plan must have no `pretrain_model` job; Snakemake lists the copies under
+"Rules with missing metadata: pretrain_model". If it plans `pretrain_model`
+jobs, step 2 finished after the copy: copy again. Then:
+
+```shell
+METHODS=l2m_meta,random_dummy DATASETS=$ALL bash _arrhenius_test_run/run.sh --no-soft-budget
+```
+
+For realization 0 the whole selection is 210 jobs, 176 more than step 1.
+
+### 5. Plots
+
+- **Evaluation plots** (accuracy against hard budget, per dataset):
+  `output/production/plots/eval_split-test/initializer-cold/eval_perf/`, made
+  by the last run of step 4. `l2m_meta` is labelled `L2M(meta)`, the random
+  policy `Random`.
+- **Job time plot** (`.../time/`): a copied `model.job_record.json` still
+  records the cube job, so the plot adds the pretraining time once more to
+  `cube` for every copy and shows none for the other datasets. Read the
+  pretraining time from the cube job alone.
+- **Loss curves**: `_minerva_test_run/plot_training_curves.py` reads only the
+  other L2M runs' log lines (`L2M <pretrain|train> step N: train loss X,
+  validation loss Y`) and does not find the `l2m_meta` lines. The same
+  values are in the log, under `classifier` and `policy`, and in Weights &
+  Biases with `--wandb` (`l2m_meta_classifier/*`, `l2m_meta_policy/*`).
+
 ## Datasets that fit
 
 From the dataset classes (`afabench.datasets`); ACTG from its reference
