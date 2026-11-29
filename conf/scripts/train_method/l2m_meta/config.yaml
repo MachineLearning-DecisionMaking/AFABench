@@ -1,0 +1,29 @@
+hydra:
+  searchpath:
+    - file://conf
+    - file://conf/components
+    - file://conf/global
+
+defaults:
+  - train_l2m_meta
+  - hydra: custom
+  - initializer: ???
+  - unmasker: ???
+  - dataset_key: ???
+  - _self_
+  - override hydra/job_logging: output_dir_colorlog
+  - override hydra/hydra_logging: colorlog
+  - override hydra/launcher: custom_slurm
+
+# The l2m_meta training stage fits nothing: it pads the dataset into the
+# pretrained model's feature and class slots and stores the context set.
+# See docs/reference/l2m_meta.md.
+
+# Validation-split instances stored as the context set; capped at the
+# split's size. Pretraining draws 10..256 context instances per task, the
+# other L2M variants store up to 900.
+context_set_size: 256
+# fixed: feature i in slot i, class c in slot c. average: n_placements
+# random slot subsets, policy logits and class probabilities averaged.
+placement: fixed
+n_placements: 1

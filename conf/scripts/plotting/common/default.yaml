@@ -17,6 +17,7 @@ method_name_mapping:
   l2m: L2M(real)
   l2m_synth: L2M(synth)
   l2m_better_synth: L2M(better synth)
+  l2m_meta: L2M(meta)
   permutation: PT
   cae: CAE
   random_dummy: Random
@@ -37,6 +38,7 @@ method_policy_family_mapping:
   l2m: l2m
   l2m_synth: l2m_synth
   l2m_better_synth: l2m_better_synth
+  l2m_meta: l2m_meta
   permutation: static
   cae: static
   random_dummy: dummy
@@ -56,6 +58,7 @@ method_family_color_schemes:
     l2m: '#000000'
     l2m_synth: '#555555'
     l2m_better_synth: '#888888'
+    l2m_meta: '#BBBBBB'
   colorbrewer_set1:
     eddi: '#E41A1C'
     gdfs: '#377EB8'
@@ -69,6 +72,7 @@ method_family_color_schemes:
     l2m: '#000000'
     l2m_synth: '#555555'
     l2m_better_synth: '#888888'
+    l2m_meta: '#BBBBBB'
   colorbrewer_set2:
     eddi: '#66C2A5'
     gdfs: '#FC8D62'
@@ -82,6 +86,7 @@ method_family_color_schemes:
     l2m: '#000000'
     l2m_synth: '#555555'
     l2m_better_synth: '#888888'
+    l2m_meta: '#BBBBBB'
   colorbrewer_dark2:
     eddi: '#1B9E77'
     gdfs: '#D95F02'
@@ -95,6 +100,7 @@ method_family_color_schemes:
     l2m: '#000000'
     l2m_synth: '#555555'
     l2m_better_synth: '#888888'
+    l2m_meta: '#BBBBBB'
 
 active_method_color_scheme: colorbrewer_dark2
 

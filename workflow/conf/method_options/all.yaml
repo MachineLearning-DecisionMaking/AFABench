@@ -127,6 +127,24 @@ method_options:
     # budget must stay below the dataset's number of selections.
     train_hard_budget: {cube: 10, miniboone_subset: 7, metabric: 7}
     hard_budget_ignored_datasets: [actg, bank_marketing, ckd, cube_nm, cube_nm_without_noise, cube_nonuniform_costs, cube_without_noise, diabetes, fashion_mnist, imagenette, miniboone, mnist, physionet_challenge_2012, synthetic_mnist, synthetic_mnist_without_noise]
+  # L2M-meta (docs/reference/l2m_meta.md): one pretrained model, padded to
+  # each dataset's features and classes at training, which fits nothing.
+  # Datasets of more than 45 features or 8 classes are ignored.
+  l2m_meta:
+    pretrained_model_name: "l2m_meta"
+    train_script_name: "l2m_meta"
+    # Query instances attend to the stored context set only, never to each
+    # other, so the batch size is a throughput knob only and does not change
+    # results.
+    eval_batch_size:
+      default: 128
+    # Hard-budget setting only. L2M has no stop action and its policy does
+    # not depend on the budget, so one trained policy serves every
+    # evaluation budget; the budget must stay below the dataset's number of
+    # selections.
+    # The largest eval hard budget of each dataset (eval_hard_budgets/all.yaml).
+    train_hard_budget: {actg: 10, bank_marketing: 7, ckd: 7, cube: 10, cube_nonuniform_costs: 7, cube_without_noise: 10, diabetes: 15, metabric: 7, miniboone_subset: 7, physionet_challenge_2012: 15}
+    hard_budget_ignored_datasets: [cube_nm, cube_nm_without_noise, fashion_mnist, imagenette, miniboone, mnist, synthetic_mnist, synthetic_mnist_without_noise]
   cae:
     train_script_name: "cae"
     train_hard_budget: {cube_nonuniform_costs: 20}

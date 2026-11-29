@@ -1,0 +1,105 @@
+hydra:
+  searchpath:
+    - file://conf
+    - file://conf/components
+    - file://conf/global
+
+# No dataset_override and no task_prior group: the l2m_meta model does not
+# depend on the dataset key it is launched for, so every dataset gets the
+# same pretrained model from the same config and seed.
+defaults:
+  - pretrain_l2m_meta
+  - hydra: custom
+  - initializer: ???
+  - unmasker: ???
+  - dataset_key: ???
+  - _self_
+  - override hydra/job_logging: output_dir_colorlog
+  - override hydra/hydra_logging: colorlog
+  - override hydra/launcher: custom_slurm
+
+# The thesis repository's configs/meta_l2m.yaml (branch meta-l2m-padding);
+# the comment names its key. Both of its phases run in this stage:
+# phase 1 (--mode train) pretrains the classifier, phase 2 (--mode
+# train_afa) the policy. See docs/reference/l2m_meta.md.
+
+# ---- tasks: the TabICL v1 prior -------------------------------------------
+input_width: 45 # feature_dim (D): tasks have 1..45 real features
+n_class_slots: 8 # label_dim (K): one-hot slots; more classes are rejected
+mask_absent_classes: true # mask_absent_classes
+prior_type: prior_bag_plus_tree # prior_type
+fixed_n_features: false # prior_fix_num_features
+fixed_n_classes: false # prior_fix_num_classes
+scatter_features: true # prior_scatter_features
+scatter_classes: true # prior_scatter_classes
+task_workers: 4 # processes generating tasks ahead of use
+
+# ---- model ----------------------------------------------------------------
+architecture:
+  model_dim: 256 # d_model
+  embedding_depth: 4 # emb_depth
+  prediction_depth: 1 # pred_depth
+  n_layers: 6 # num_layers
+  n_heads: 4 # nhead
+  feedforward_dim: 1024 # dim_feedforward
+  dropout: 0.0
+
+# ---- both phases ------------------------------------------------------------
+batch_size: 16 # tasks per micro-batch
+grad_accum_steps: 4 # micro-batches per optimizer step: 64 tasks per step
+n_context_min: 10 # num_ctx_min: context instances, drawn per micro-batch
+n_context_max: 256 # num_ctx_max
+n_context_log_uniform: true # num_ctx_log_uniform
+validation_n_context: 50 # eval_num_ctx: context of the validation tasks
+n_validation_tasks: 200 # eval_batch_size
+mixed_precision: true # bf16, as Accelerator(mixed_precision="bf16")
+max_grad_norm: 1.0 # max_grad_norm, every optimizer step of both phases
+
+# ---- phase 1: classifier --------------------------------------------------
+sequence_length: 512 # num_points: rows per task and per validation task
+n_steps: 100000 # num_steps: PLACEHOLDER, optimizer steps
+lr: 1e-4 # lr
+lr_schedule: cosine # lr_schedule: warm-up, then cosine decay to 0
+warmup_steps: 1000 # num_warmup_steps
+checkpoint_interval: 500 # checkpoint_interval
+levels_per_step: 8 # num_levels_per_step: of the D + 1 = 46 levels
+backward_per_level: true # backward_per_level
+# Folder for every curriculum stage's best_model_stageI.pt and
+# last_model_stageI.pt; null keeps them in memory only.
+stage_checkpoint_dir: null
+# curriculum: optional stages replacing n_steps, sequence_length, lr,
+# warmup_steps and lr_schedule. A stage has n_steps and either
+# sequence_length or sequence_length_min + sequence_length_max (drawn per
+# micro-batch, log-uniformly with log_uniform: true); optionally lr,
+# warmup_steps, lr_schedule, freeze_embedder (the token embedder only) and
+# validation_sequence_length (eval_num_points: rows of the stage's own
+# validation tasks; default sequence_length, or sequence_length_min).
+# Every stage keeps its own best validation state; phase 2 starts from the
+# best state of the last one. The 200 validation tasks run as one forward
+# pass, so keep validation_sequence_length small for long-row stages.
+curriculum: null
+# curriculum:
+#   - n_steps: 60000 # PLACEHOLDER
+#     sequence_length: 512
+#   - n_steps: 30000 # PLACEHOLDER
+#     sequence_length_min: 1024
+#     sequence_length_max: 8000
+#     log_uniform: true
+#     validation_sequence_length: 1024
+#   - n_steps: 10000 # PLACEHOLDER
+#     sequence_length_min: 4000
+#     sequence_length_max: 8000
+#     freeze_embedder: true
+#     validation_sequence_length: 1024
+
+# ---- phase 2: policy ------------------------------------------------------
+policy_sequence_length: 1024 # num_points_afa: rows per task and validation task
+policy_n_steps: 100000 # num_steps_afa: PLACEHOLDER; 0 skips phase 2
+policy_lr: 1e-4 # lr_selector
+backbone_lr: 1e-5 # lr_backbone: the classifier head (encoder stays frozen)
+policy_lr_schedule: constant # scheduler_afa: None
+policy_warmup_steps: 500 # num_steps_afa_warmup (linear or cosine only)
+temperature: 0.1 # temp (temp_decay: False)
+policy_checkpoint_interval: 200 # checkpoint_interval_afa
+policy_select_autoreg: false # afa_select_autoreg (KNOWN_ISSUES B2 fix)
+policy_freeze_classifier: false # freeze_encoder: false trains the classifier head

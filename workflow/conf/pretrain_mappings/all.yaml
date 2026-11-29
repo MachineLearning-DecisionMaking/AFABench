@@ -56,6 +56,14 @@ pretrain_mapping:
     pretrain_params:
       ["task_prior=tabicl_v1", "prior_type=prior_bag_plus_tree"]
 
+  # L2M-meta: one model for every dataset of at most 45 features and 8
+  # classes, pretrained (classifier and policy) on the TabICL v1 prior
+  # without reading the dataset; see docs/reference/l2m_meta.md for running
+  # it once and reusing the bundle for every dataset.
+  l2m_meta:
+    pretrain_script_name: "l2m_meta"
+    pretrain_params: []
+
   # Example: If you need a variant with specific parameters
   # pvae_custom:
   #   pretrain_script_name: "odin"

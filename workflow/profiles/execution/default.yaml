@@ -39,3 +39,7 @@ execution:
     l2m_better_synth:
       training: cuda
       evaluation: cuda
+    # The training stage only pads the dataset and draws the context set.
+    l2m_meta:
+      training: cpu
+      evaluation: cuda
