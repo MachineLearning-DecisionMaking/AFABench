@@ -165,7 +165,7 @@ def train_l2m(
             validation_loss=validation_loss,
             metric_logger=metric_logger,
         )
-    context_features, context_labels = _draw_context_set(
+    context_features, context_labels = draw_context_set(
         inputs.val_dataset().get_all_data(),
         n_features=model.n_features,
         context_set_size=cfg.context_set_size,
@@ -211,7 +211,7 @@ def _check_config(cfg: L2MTrainingConfig, inputs: FitInputs) -> None:
         raise ValueError(msg)
 
 
-def _draw_context_set(
+def draw_context_set(
     validation_data: tuple[Features, Label],
     *,
     n_features: int,
