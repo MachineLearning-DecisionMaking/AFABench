@@ -42,6 +42,9 @@ from afabench.components.methods.discriminative.l2m.models import (
     L2MModel,
     label_dim,
 )
+from afabench.components.methods.discriminative.l2m.resource_monitor import (
+    ResourceMonitor,
+)
 from afabench.components.methods.discriminative.l2m.tabicl_task_sampler import (
     TabICLTaskSampler,
 )
@@ -615,3 +618,41 @@ def test_training_rejects_a_dataset_wider_than_the_model(
 
     with pytest.raises(ValueError, match="20 features"):
         train_l2m_meta(cfg, inputs=load_inputs(cfg))
+
+
+def test_the_resource_monitor_reports_cpu_and_no_gpu_on_a_cpu_fit() -> None:
+    # A long period: the test takes the samples, not the thread.
+    monitor = ResourceMonitor(CPU, period=3600.0)
+
+    with monitor:
+        # Busy work, so that the process uses some CPU time.
+        torch.randn(256, 256) @ torch.randn(256, 256)
+        monitor.sample()
+        summary = monitor.interval_summary()
+
+    assert "gpu_util" not in summary
+    assert "gpu_mem_gb" not in summary
+    assert 0.0 <= summary["cpu_util"] <= 100.0 * monitor.n_cpus
+    assert "no GPU" in monitor.describe()
+    # The summary resets: nothing was sampled since.
+    assert monitor.interval_summary() == {}
+
+
+def test_pretraining_logs_resource_usage_after_its_other_fields(
+    tmp_path: Path,
+) -> None:
+    cfg = replace(
+        _pretraining_config(tmp_path, CubeDataset(n_samples=96, seed=0)),
+        policy_n_steps=0,
+    )
+    metrics: list[dict[str, float]] = []
+
+    pretrain_l2m_meta(cfg, metrics.append)
+
+    for line in metrics:
+        names = list(line)
+        assert names[0] == "l2m_meta_classifier/step"
+        assert "l2m_meta_classifier/gpu_util" not in names
+        # Resource fields, where sampled, come after every training field.
+        resource = [n for n in names if n.endswith(("_util", "_mem_gb"))]
+        assert names[len(names) - len(resource) :] == resource

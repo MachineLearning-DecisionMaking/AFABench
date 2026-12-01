@@ -114,7 +114,15 @@ Every validation logs, under `l2m_meta_classifier/` and
 `l2m_meta_policy/`: `step`, `stage` (phase 1), `train_loss` (mean of the
 last interval's steps, the thesis's running average), `step_train_loss`,
 `val_loss`, `val_rows` (phase 1), `grad_norm` (before clipping), `lr` and
-`prior_rejected_fraction` (of the datasets the training tasks drew so far).
+`prior_rejected_fraction` (of the datasets the training tasks drew so far),
+then the resource usage since the previous validation, where it can be
+measured (`resource_monitor.py`, a background thread sampling every 5 s):
+`gpu_util` (mean GPU utilization in percent, through NVML or
+`nvidia-smi`), `gpu_mem_gb` (peak memory torch allocated on the GPU) and
+`cpu_util` (mean CPU use of the fit and its task worker processes, in
+percent of the job's CPUs, through `psutil`). On a CPU-only machine the GPU
+fields are absent. The job's first `L2M meta resources:` line names the
+allocated CPUs, the GPU and its memory, and the task worker count.
 
 ### Training
 

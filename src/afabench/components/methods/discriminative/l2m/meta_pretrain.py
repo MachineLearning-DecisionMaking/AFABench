@@ -60,6 +60,9 @@ from afabench.components.methods.discriminative.l2m.models import (
 from afabench.components.methods.discriminative.l2m.pretrain import (
     linear_schedule_with_warmup,
 )
+from afabench.components.methods.discriminative.l2m.resource_monitor import (
+    ResourceMonitor,
+)
 from afabench.components.methods.discriminative.l2m.tabicl_task_sampler import (
     TabICLTaskSampler,
     batch_seed,
@@ -385,6 +388,7 @@ class _Fit:
     accelerator: UpstreamAccelerator
     device: torch.device
     metric_logger: MetricLogger | None
+    monitor: ResourceMonitor
 
     def batches(
         self, shapes: BatchShapes
@@ -399,6 +403,9 @@ class _Fit:
         )
 
     def log(self, phase: str, metrics: dict[str, float]) -> None:
+        # Usage since the previous log line, last so that readers of the
+        # earlier fields are unaffected.
+        metrics = {**metrics, **self.monitor.interval_summary()}
         log.info(
             "L2M meta %s step %d: %s",
             phase,
@@ -458,8 +465,14 @@ def pretrain_l2m_meta(
         ),
         device=device,
         metric_logger=metric_logger,
+        monitor=ResourceMonitor(device),
     )
-    with fit.accelerator.prepared(model):
+    log.info(
+        "L2M meta resources: %s, %d task worker processes",
+        fit.monitor.describe(),
+        cfg.task_workers,
+    )
+    with fit.monitor, fit.accelerator.prepared(model):
         model.load_state_dict(_fit_classifier(fit))
         if cfg.policy_n_steps:
             model.load_state_dict(_fit_policy(fit))
