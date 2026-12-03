@@ -34,6 +34,10 @@ set-resources:
   # Walltime lives in site.yaml; only explicit --set-resources overrides it.
   pretrain_model:
     cpus_per_task: 8
+    # 64 GB: l2m_meta's pretraining holds the main process with its CUDA
+    # context and one copy of the TabICL prior per task worker process.
+    # The nodes have far more (GPU 3 TB, CPU 768 GB).
+    mem_mb_per_cpu: 8000
   train_method:
     cpus_per_task: 8
   eval_method:
