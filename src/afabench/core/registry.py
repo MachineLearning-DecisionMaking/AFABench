@@ -8,6 +8,8 @@
 
 REGISTERED_CLASSES = {
     # AFA Method Classes
+    "L2MTabICLAFAMethod": "afabench.components.methods.discriminative.l2m_tabicl.afa_methods.L2MTabICLAFAMethod",
+    "L2MTabICLBackboneAFAMethod": "afabench.components.methods.discriminative.l2m_tabicl_backbone.afa_methods.L2MTabICLBackboneAFAMethod",
     "L2MAFAMethod": "afabench.components.methods.discriminative.l2m.afa_methods.L2MAFAMethod",
     "L2MMetaAFAMethod": "afabench.components.methods.discriminative.l2m.meta_afa_method.L2MMetaAFAMethod",
     "RLAFAMethod": "afabench.components.methods.rl.common.afa_methods.RLAFAMethod",
