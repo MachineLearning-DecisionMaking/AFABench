@@ -28,6 +28,11 @@ from afabench.components.methods.discriminative.l2m.meta_config import (
     LRSchedule,
     Placement,
 )
+from afabench.components.methods.discriminative.l2m.meta_diagnostics import (
+    acquisition_headroom,
+    slot_labels,
+    weighted_summary,
+)
 from afabench.components.methods.discriminative.l2m.meta_pretrain import (
     pretrain_l2m_meta,
 )
@@ -656,3 +661,104 @@ def test_pretraining_logs_resource_usage_after_its_other_fields(
         # Resource fields, where sampled, come after every training field.
         resource = [n for n in names if n.endswith(("_util", "_mem_gb"))]
         assert names[len(names) - len(resource) :] == resource
+
+
+def test_headroom_puts_the_hindsight_best_at_or_below_every_choice() -> None:
+    sampler = _sampler(scatter=True)
+    batch = sampler.sample(
+        batch_size=3, num_ctx=20, max_num_points=50, seed=3, num_observed=WIDTH
+    )
+    model = _model()
+
+    rows = acquisition_headroom(
+        model, batch, slot_labels(batch, model.label_dim), levels=(0, 2, 99)
+    )
+
+    # Level 99 exceeds every task's features, so it has no row.
+    assert [row.level for row in rows] == [0, 2]
+    for row in rows:
+        assert row.n_queries > 0
+        assert row.nll_oracle <= row.nll_random + 1e-6
+        assert row.nll_oracle <= row.nll_policy + 1e-6
+        assert row.accuracy_oracle >= row.accuracy_random
+        assert 0.0 <= row.policy_rank <= 1.0
+        assert row.true_class_absent == 0.0  # the prior keeps them present
+    summary = weighted_summary(rows)
+    assert summary["n_queries"] == sum(row.n_queries for row in rows)
+
+
+def test_zero_phase_one_steps_need_a_model_to_start_from(
+    tmp_path: Path,
+) -> None:
+    cfg = _pretraining_config(tmp_path, CubeDataset(n_samples=96, seed=0))
+
+    with pytest.raises(ValueError, match="n_steps=0"):
+        replace(cfg, n_steps=0)
+    assert replace(cfg, n_steps=0, init_from="model.bundle").skips_classifier
+
+
+def _state(module: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {k: v.detach().clone() for k, v in module.state_dict().items()}
+
+
+@pytest.mark.parametrize("train_encoder", [False, True])
+def test_policy_only_training_starts_from_a_saved_model(
+    tmp_path: Path, train_encoder: bool
+) -> None:
+    dataset = CubeDataset(n_samples=96, seed=0)
+    base = replace(_pretraining_config(tmp_path, dataset), policy_n_steps=0)
+    saved = pretrain_l2m_meta(base)
+    bundle = _save(saved, tmp_path / "phase1.bundle")
+    cfg = replace(
+        base,
+        n_steps=0,
+        init_from=bundle,
+        policy_n_steps=2,
+        policy_freeze_classifier=True,
+        policy_train_encoder=train_encoder,
+        policy_levels_per_step=3,
+        max_grad_norm=None,
+        policy_lr=1e-2,
+        backbone_lr=1e-2,
+    )
+    metrics: list[dict[str, float]] = []
+
+    trained = pretrain_l2m_meta(cfg, metrics.append)
+
+    # Phase 1 was skipped: only policy lines, each with its random baseline.
+    assert all("l2m_meta_policy/val_loss_random" in line for line in metrics)
+    assert not any("l2m_meta_classifier/step" in line for line in metrics)
+    unchanged = (
+        ["predictor"]
+        if train_encoder
+        else [
+            "predictor",
+            "embedder",
+            "encoder",
+        ]
+    )
+    for name in unchanged:
+        before = _state(getattr(saved.ltm, name))
+        for key, value in _state(getattr(trained.ltm, name)).items():
+            assert torch.equal(value, before[key]), name
+    if train_encoder:
+        assert not torch.equal(
+            trained.ltm.encoder.layers[0].linear1.weight,
+            saved.ltm.encoder.layers[0].linear1.weight,
+        )
+    # The policy head was drawn anew, not loaded, and has trained.
+    assert not torch.equal(
+        trained.ltm.selector[-1].weight, saved.ltm.selector[-1].weight
+    )
+
+
+def test_a_model_with_another_config_cannot_be_loaded(tmp_path: Path) -> None:
+    other = _save(_model(width=12, n_class_slots=8), tmp_path / "other.bundle")
+    cfg = replace(
+        _pretraining_config(tmp_path, CubeDataset(n_samples=96, seed=0)),
+        n_steps=0,
+        init_from=other,
+    )
+
+    with pytest.raises(ValueError, match="model config"):
+        pretrain_l2m_meta(cfg)

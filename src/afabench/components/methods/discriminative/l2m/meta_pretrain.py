@@ -73,16 +73,20 @@ from afabench.components.methods.discriminative.l2m.upstream.experiment_utils im
 from afabench.components.methods.discriminative.l2m.upstream.experiment_utils import (
     eval_afa,
 )
+from afabench.components.methods.discriminative.l2m.upstream.ltm import LTM
 from afabench.components.methods.discriminative.l2m.upstream.utils import (
     ConcreteSelector,
 )
 from afabench.components.methods.discriminative.l2m.upstream_fit import (
     UpstreamAccelerator,
 )
+from afabench.core.bundle_system.bundle import load_bundle
 from afabench.fit.inputs import FitInputs
 
 log = logging.getLogger(__name__)
 
+# Seed of the random acquisitions the policy's validation is compared with.
+_RANDOM_POLICY_SEED = 0
 # The phases' own streams of seeded batches.
 CLASSIFIER_STREAM = 0
 POLICY_STREAM = 1
@@ -447,6 +451,8 @@ def pretrain_l2m_meta(
         **asdict(cfg.architecture),
         mask_absent_classes=cfg.mask_absent_classes,
     ).to(device)
+    if cfg.init_from is not None:
+        _load_initial_state(model, cfg)
     fit = _Fit(
         cfg=cfg,
         model=model,
@@ -473,12 +479,86 @@ def pretrain_l2m_meta(
         cfg.task_workers,
     )
     with fit.monitor, fit.accelerator.prepared(model):
-        model.load_state_dict(_fit_classifier(fit))
+        if not cfg.skips_classifier:
+            model.load_state_dict(_fit_classifier(fit))
         if cfg.policy_n_steps:
             model.load_state_dict(_fit_policy(fit))
     for parameter in model.parameters():
         parameter.requires_grad = True
     return model.cpu().eval()
+
+
+def _load_initial_state(
+    model: L2MModel, cfg: L2MMetaPretrainingConfig
+) -> None:
+    """
+    Load `cfg.init_from` into `model`, which must have the same config.
+
+    With `init_reset_policy` the policy head keeps the fresh, seeded
+    initialization of `model`, so that a policy trains from scratch on the
+    loaded classifier.
+    """
+    assert cfg.init_from is not None
+    loaded = load_bundle(
+        Path(cfg.init_from), expect=L2MModel, device=model.device
+    ).obj
+    if loaded.model_config != model.model_config:
+        msg = (
+            f"init_from={cfg.init_from!r} has the model config "
+            f"{loaded.model_config}, not this config's {model.model_config}"
+        )
+        raise ValueError(msg)
+    state = loaded.state_dict()
+    if cfg.init_reset_policy:
+        fresh = model.state_dict()
+        state = {
+            name: fresh[name] if name.startswith("ltm.selector.") else tensor
+            for name, tensor in state.items()
+        }
+    model.load_state_dict(state)
+    log.info(
+        "L2M meta: loaded %s (policy head %s)",
+        cfg.init_from,
+        "drawn anew" if cfg.init_reset_policy else "loaded",
+    )
+
+
+def _random_policy_validation_loss(
+    upstream: dict[str, Any],
+    sampler: TabICLTaskSampler,
+    ltm: LTM,
+    temperature: float,
+) -> float:
+    """
+    Compute the vendored `eval_afa` loss with random acquisitions.
+
+    The same validation tasks and starting masks, one random available
+    feature per query instead of the policy's; a fixed generator draws the
+    same features at every validation, so the value moves only with the
+    classifier head.
+    """
+    eval_batch = upstream["eval_sets"]["afa"]["eval"]
+    full_batch = upstream["eval_sets"]["afa"]["full"]
+    mask = eval_batch["maskt"]
+    available = (1 - mask) * eval_batch["rt"]
+    has_available = (available.sum(dim=-1) > 0).float().unsqueeze(-1)
+    generator = torch.Generator().manual_seed(_RANDOM_POLICY_SEED)
+    random_logits = torch.randn(mask.shape, generator=generator).to(
+        mask.device
+    )
+    khot = ConcreteSelector()(
+        random_logits,
+        temp=temperature,
+        deterministic=True,
+        feature_groups=sampler.feature_groups,
+        available=available,
+    )
+    outs = ltm(
+        sampler.mask_features(full_batch, mask=torch.max(mask, khot)),
+        reduce_ll=False,
+    )
+    loss = (outs["loss"] * has_available).sum() / (has_available.sum() + 1e-8)
+    return float(loss)
 
 
 def _fit_classifier(fit: _Fit) -> ModelState:
@@ -611,13 +691,13 @@ def _fit_policy(fit: _Fit) -> ModelState:
     ltm = model.ltm
     # The branch's `sim_train_afa`: the embedder and the encoder stay
     # frozen; `freeze_encoder: False` trains the classifier head too.
+    # `policy_train_encoder` trains them as well, as `real_train_afa`.
     for parameter in model.parameters():
-        parameter.requires_grad = False
+        parameter.requires_grad = cfg.policy_train_encoder
     for parameter in ltm.selector.parameters():
         parameter.requires_grad = True
-    if not cfg.policy_freeze_classifier:
-        for parameter in ltm.predictor.parameters():
-            parameter.requires_grad = True
+    for parameter in ltm.predictor.parameters():
+        parameter.requires_grad = not cfg.policy_freeze_classifier
     policy_parameters = list(ltm.selector.parameters())
     policy_ids = {id(parameter) for parameter in policy_parameters}
     optimizer = torch.optim.Adam(
@@ -680,6 +760,7 @@ def _fit_policy(fit: _Fit) -> ModelState:
                     ),
                     max_grad_norm=cfg.max_grad_norm,
                     select_autoreg=cfg.policy_select_autoreg,
+                    levels_per_step=cfg.policy_levels_per_step,
                 )
                 loss += result.loss
                 if result.grad_norm is not None:
@@ -695,6 +776,9 @@ def _fit_policy(fit: _Fit) -> ModelState:
                     fit.accelerator,
                     cfg.temperature,
                 )
+                random_loss = _random_policy_validation_loss(
+                    upstream, fit.sampler, ltm, cfg.temperature
+                )
             model.train()
             best.offer(float(validation_loss), model)
             fit.log(
@@ -704,6 +788,9 @@ def _fit_policy(fit: _Fit) -> ModelState:
                     "train_loss": running.mean,
                     "step_train_loss": loss / cfg.grad_accum_steps,
                     "val_loss": float(validation_loss),
+                    # The same validation with random acquisitions: the
+                    # policy has learned something only below it.
+                    "val_loss_random": random_loss,
                     "grad_norm": grad_norm,
                     "lr": optimizer.param_groups[0]["lr"],
                     "prior_rejected_fraction": prior_draws.rejected_fraction,

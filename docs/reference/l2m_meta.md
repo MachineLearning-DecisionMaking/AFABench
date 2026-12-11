@@ -89,6 +89,10 @@ It has no `dataset_override` and no `task_prior` group.
 | `policy_checkpoint_interval` | 200 | `checkpoint_interval_afa` | Phase 2 validation interval |
 | `policy_select_autoreg` | false | `afa_select_autoreg` | The policy's forward pass without labelled query copies, as at evaluation |
 | `policy_freeze_classifier` | false | `freeze_encoder` | true trains the policy head only |
+| `policy_train_encoder` | false | – | true trains the token embedder and the encoder in phase 2 too, at `backbone_lr`, as upstream's `real_train_afa` |
+| `policy_levels_per_step` | null | – | Score the policy on this many of the 45 acquisition states of each task, scaled to an unbiased estimate; null scores all 45. The states advance by random features, so they do not depend on the policy; fewer states mean fewer forward passes and less memory |
+| `init_from` | null | – | An existing l2m_meta `model.bundle` to start from; its model config must match. With `n_steps: 0` and no curriculum, phase 1 is skipped and only the policy trains |
+| `init_reset_policy` | true | – | With `init_from`, draw the policy head anew instead of loading it |
 
 A curriculum stage has `n_steps` and either `sequence_length` or
 `sequence_length_min` and `sequence_length_max` (drawn per micro-batch,
@@ -123,6 +127,40 @@ measured (`resource_monitor.py`, a background thread sampling every 5 s):
 percent of the job's CPUs, through `psutil`). On a CPU-only machine the GPU
 fields are absent. The job's first `L2M meta resources:` line names the
 allocated CPUs, the GPU and its memory, and the task worker count.
+
+In phase 2 each validation also logs `val_loss_random`: the same
+validation tasks and starting states with one random available feature
+acquired instead of the policy's. The policy has learned something only
+where `val_loss` is below it.
+
+### Diagnosing the policy
+
+`scripts/misc/l2m_meta_policy_headroom.py` scores, at random acquisition
+states, the classifier's NLL and accuracy after one more acquisition:
+random, the policy's choice, and the feature that is best in hindsight with
+the true label (an upper bound for any one-step policy). It trains nothing.
+
+```bash
+uv run python scripts/misc/l2m_meta_policy_headroom.py prior --model <model.bundle> --device cuda --out headroom_prior.json
+uv run python scripts/misc/l2m_meta_policy_headroom.py dataset --method <method.bundle> --split output/production/datasets/<key>/0/test.bundle --device cuda --out headroom_<key>.json
+```
+
+`prior` draws tasks from the prior the model was pretrained on (settings
+from the bundle's metadata; `--n-tasks`, `--rows`, `--n-context`);
+`dataset` uses a trained method's context set and first placement on
+`--n-queries` instances of a split. `--levels` (repeatable) chooses the
+acquisition levels. `nll_oracle` close to `nll_random` means one
+acquisition gains little, so the one-step training loss carries little
+signal; `nll_policy` close to `nll_random` with `nll_oracle` clearly lower
+means the policy fails to learn it. `policy_rank` is 0 for the best
+feature, 1 for the worst and 0.5 on average for random choices. Queries
+whose true class has no context instance (`true_class_absent`) are left out
+of the means, since class masking gives them an NLL of about 1e4.
+
+To train only a policy on an existing model, copy its bundle out of
+`output/` (a rerun of the pretraining deletes its output folder first) and
+set, for example,
+`pretrain_params: ["init_from=models/l2m_meta_20k.bundle", "n_steps=0", "policy_n_steps=2000", "policy_levels_per_step=8"]`.
 
 ### Training
 

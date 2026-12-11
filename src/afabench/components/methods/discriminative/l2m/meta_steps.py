@@ -306,6 +306,7 @@ def afa_training_step(
     micro_step: MicroStep,
     max_grad_norm: float | None,
     select_autoreg: bool,
+    levels_per_step: int | None = None,
 ) -> StepResult:
     """
     Phase 2, upstream's `sequential` strategy: train the policy.
@@ -313,7 +314,25 @@ def afa_training_step(
     For each of the D acquisitions from an empty mask, the policy's
     straight-through Gumbel-softmax action is scored by the classifier's
     loss after acquiring it; the state then advances by a random feature.
+    With `levels_per_step`, `_afa_training_step_levels` scores only that
+    many of the D states.
     """
+    if levels_per_step is not None:
+        return _afa_training_step_levels(
+            model,
+            sampler,
+            batch,
+            optimizer,
+            scheduler,
+            accelerator,
+            selector_fn,
+            temperature=temperature,
+            n_features=n_features,
+            micro_step=micro_step,
+            max_grad_norm=max_grad_norm,
+            select_autoreg=select_autoreg,
+            levels_per_step=levels_per_step,
+        )
     feature_groups = sampler.feature_groups
     mask = sampler.initialize_mask(batch)
     total_loss: torch.Tensor | float = 0.0
@@ -351,5 +370,96 @@ def afa_training_step(
         )
     return StepResult(
         loss=float(total_loss.detach().item() / total_actions),
+        grad_norm=grad_norm,
+    )
+
+
+def _afa_training_step_levels(
+    model: LTM,
+    sampler: RealDataSampler,
+    batch: UpstreamBatch,
+    optimizer: torch.optim.Optimizer,
+    scheduler: Scheduler | None,
+    accelerator: UpstreamAccelerator,
+    selector_fn: ConcreteSelector,
+    *,
+    temperature: float,
+    n_features: int,
+    micro_step: MicroStep,
+    max_grad_norm: float | None,
+    select_autoreg: bool,
+    levels_per_step: int,
+) -> StepResult:
+    """
+    Phase 2 on `levels_per_step` of the D acquisition states.
+
+    The states advance by random features, not by the policy, so they do
+    not depend on the model: all D are drawn first, with the normalizer
+    (the queries that still have a feature to acquire, over all D states),
+    and the policy is scored on a random subset of them, scaled by
+    D / `levels_per_step`. That is an unbiased estimate of the all-state
+    loss at a fraction of the forward passes and of the memory, since the
+    graph holds only the chosen states. Not in the thesis branch.
+    """
+    feature_groups = sampler.feature_groups
+    masks: list[TargetMask] = []
+    has_available: list[torch.Tensor] = []
+    mask = sampler.initialize_mask(batch)
+    with torch.no_grad():
+        for _ in range(n_features):
+            available = (1 - mask) * batch["rt"]
+            masks.append(mask)
+            has_available.append(
+                (available.sum(dim=-1) > 0).float().unsqueeze(-1)
+            )
+            mask = _reveal_random_feature(
+                selector_fn, batch, mask, temperature, feature_groups
+            )
+    total_actions = float(sum(h.sum().item() for h in has_available))
+    if levels_per_step >= n_features:
+        chosen, scale = list(range(n_features)), 1.0
+    else:
+        chosen = sorted(torch.randperm(n_features)[:levels_per_step].tolist())
+        scale = n_features / levels_per_step
+    if micro_step.first:
+        optimizer.zero_grad()
+    total_loss: torch.Tensor | float = 0.0
+    for level in chosen:
+        if not has_available[level].any():
+            continue
+        mask = masks[level]
+        with accelerator.autocast():
+            full_batch = {k: v.clone().detach() for k, v in batch.items()}
+            input_batch = sampler.mask_features(full_batch, mask=mask)
+            logits = model.select_action(input_batch, autoreg=select_autoreg)
+            soft = selector_fn(
+                logits,
+                temp=temperature,
+                feature_groups=feature_groups,
+                available=(1 - mask) * input_batch["rt"],
+            )
+            soft_batch = sampler.mask_features(
+                full_batch, mask=torch.max(mask, soft)
+            )
+            outs = model(soft_batch, reduce_ll=False)
+            total_loss = total_loss + (
+                (outs["loss"] * has_available[level]).sum() * scale
+            )
+    grad_norm = None
+    if isinstance(total_loss, torch.Tensor):
+        accelerator.backward(total_loss / total_actions / micro_step.count)
+    if micro_step.last:
+        grad_norm = update_parameters(
+            model, optimizer, scheduler, accelerator, max_grad_norm
+        )
+    return StepResult(
+        loss=(
+            float(total_loss.detach())
+            if isinstance(total_loss, torch.Tensor)
+            else 0.0
+        )
+        / total_actions
+        if total_actions
+        else 0.0,
         grad_norm=grad_norm,
     )

@@ -181,6 +181,28 @@ class L2MMetaPretrainingConfig(PretrainingContract):
     policy_checkpoint_interval: int
     policy_select_autoreg: bool
     policy_freeze_classifier: bool
+    # Not in the thesis branch; the defaults keep its behaviour. Train the
+    # token embedder and the encoder in phase 2 as well, at `backbone_lr`,
+    # as upstream's `real_train_afa` does.
+    policy_train_encoder: bool = False
+    # Score the policy on this many of the D acquisition states of a task's
+    # random trajectory, scaled to an unbiased estimate of the all-state
+    # loss; None scores all D, as the thesis branch.
+    policy_levels_per_step: int | None = None
+    # Start from this existing l2m_meta pretrained model bundle instead of
+    # a new model; with n_steps 0 (and no curriculum) phase 1 is skipped and
+    # only the policy trains. `init_reset_policy` draws the policy head anew.
+    init_from: str | None = None
+    init_reset_policy: bool = True
+
+    @property
+    def skips_classifier(self) -> bool:
+        """Whether phase 1 is skipped: a loaded model and no phase-1 steps."""
+        return (
+            self.init_from is not None
+            and self.n_steps == 0
+            and self.curriculum is None
+        )
 
     def __post_init__(self) -> None:
         _check_positive(
@@ -190,10 +212,24 @@ class L2MMetaPretrainingConfig(PretrainingContract):
             n_context_min=self.n_context_min,
             validation_n_context=self.validation_n_context,
             n_validation_tasks=self.n_validation_tasks,
-            n_steps=self.n_steps,
             checkpoint_interval=self.checkpoint_interval,
             policy_checkpoint_interval=self.policy_checkpoint_interval,
         )
+        if self.n_steps < 1 and not self.skips_classifier:
+            msg = (
+                f"n_steps={self.n_steps} must be at least 1; 0 only skips "
+                f"phase 1 with init_from set and no curriculum"
+            )
+            raise ValueError(msg)
+        if (
+            self.policy_levels_per_step is not None
+            and self.policy_levels_per_step < 1
+        ):
+            msg = (
+                f"policy_levels_per_step={self.policy_levels_per_step} "
+                f"must be at least 1"
+            )
+            raise ValueError(msg)
         if not 2 <= self.n_class_slots <= MAX_PRIOR_CLASSES:
             msg = (
                 f"n_class_slots={self.n_class_slots} must be between 2 and "

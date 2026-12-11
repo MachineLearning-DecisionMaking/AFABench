@@ -103,3 +103,12 @@ temperature: 0.1 # temp (temp_decay: False)
 policy_checkpoint_interval: 200 # checkpoint_interval_afa
 policy_select_autoreg: false # afa_select_autoreg (KNOWN_ISSUES B2 fix)
 policy_freeze_classifier: false # freeze_encoder: false trains the classifier head
+# Not in the thesis branch (defaults keep its behaviour):
+policy_train_encoder: false # true: phase 2 also trains embedder and encoder at backbone_lr, as upstream's real_train_afa
+policy_levels_per_step: null # score the policy on this many of the 45 acquisition states per step (unbiased); null = all 45
+# ---- policy only, from an existing model ----------------------------------
+# Path to an existing l2m_meta model.bundle; with n_steps=0 (and no
+# curriculum) phase 1 is skipped and only the policy trains. Copy the
+# bundle out of output/ first: a rerun deletes its own output folder.
+init_from: null
+init_reset_policy: true # draw the policy head anew instead of loading it
