@@ -7,7 +7,8 @@
     "**/node_modules",
     "**/__pycache__",
     "src/afabench/components/methods/discriminative/l2m/upstream",
-    "src/afabench/components/methods/discriminative/l2m/tabicl_v1_prior"
+    "src/afabench/components/methods/discriminative/l2m/tabicl_v1_prior",
+    "src/afabench/components/methods/discriminative/icl_policy/upstream"
   ],
   "strict": [],
   "ignore": [],

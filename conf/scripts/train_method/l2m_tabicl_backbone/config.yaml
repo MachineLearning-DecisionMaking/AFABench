@@ -1,0 +1,20 @@
+hydra:
+  searchpath:
+    - file://conf
+    - file://conf/components
+    - file://conf/global
+
+defaults:
+  - train_l2m_tabicl_backbone
+  - hydra: custom
+  - initializer: ???
+  - unmasker: ???
+  - dataset_key: ???
+  - _self_
+  - optional experiment@_global_: ${dataset_key}
+  - override hydra/job_logging: output_dir_colorlog
+  - override hydra/hydra_logging: colorlog
+  - override hydra/launcher: custom_slurm
+
+# Deliberately small reference-path defaults, not a cluster-scale recipe.
+tabicl_checkpoint_path: ???

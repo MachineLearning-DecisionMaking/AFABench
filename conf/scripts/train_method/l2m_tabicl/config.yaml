@@ -1,0 +1,32 @@
+hydra:
+  searchpath:
+    - file://conf
+    - file://conf/components
+    - file://conf/global
+
+defaults:
+  - train_l2m_tabicl
+  - hydra: custom
+  - initializer: ???
+  - unmasker: ???
+  - dataset_key: ???
+  - _self_
+  - optional experiment@_global_: ${dataset_key}
+  - override hydra/job_logging: output_dir_colorlog
+  - override hydra/hydra_logging: colorlog
+  - override hydra/launcher: custom_slurm
+
+# Development settings for integration checks, not benchmark defaults.
+tabicl_checkpoint_path: ???
+synthetic_prior: mother_tree_tabiclv2
+training_prior_dir: ???
+validation_prior_dir: ???
+training_batch_limit: 1
+validation_batch_limit: 1
+training_task_limit: null
+validation_task_limit: null
+context_set_size: 8
+n_steps: 10
+checkpoint_interval: 5
+temperature: 0.1
+policy_lr: 1e-4
