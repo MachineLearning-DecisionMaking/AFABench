@@ -336,7 +336,7 @@ def plot(
     mpl.rcParams["hatch.linewidth"] = 0.35
     limits = _limits(scores, datasets)
     strip = 0.86 if legend else 0.32
-    body = 0.26 + 0.235 * len(methods)
+    body = 0.26 + 0.205 * len(methods)
     height = strip + body
     figure, axes = plt.subplots(
         1,
