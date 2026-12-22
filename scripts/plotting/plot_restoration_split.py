@@ -312,12 +312,12 @@ def _legend(*, policy: bool) -> list[Line2D | Patch]:
             facecolor=SURFACE,
             edgecolor=ROW_HATCH_COLOR,
             hatch=ROW_HATCH,
-            label="Non-Myopic, Intermediate Reward",
+            label="Non-Myopic, Dense Reward",
         ),
         Patch(
             facecolor=SURFACE,
             edgecolor=INK,
-            label="Non-Myopic, Terminal Objective",
+            label="Non-Myopic, Sparse Reward",
         ),
     ]
     return handles
