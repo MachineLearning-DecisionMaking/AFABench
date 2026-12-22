@@ -292,7 +292,7 @@ def _legend(*, policy: bool) -> list[Line2D | Patch]:
     ]
     references = [("Complete Data", INK)]
     if policy:
-        references.append(("Complete Data, Same Predictor", POLICY_COLOR))
+        references.append(("Complete Data (Policy Only)", POLICY_COLOR))
     handles += [
         Line2D(
             [],
