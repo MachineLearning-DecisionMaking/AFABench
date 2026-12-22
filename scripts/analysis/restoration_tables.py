@@ -60,6 +60,25 @@ REFERENCE_RATE = {0.3: 0.5, 0.5: 0.7, 0.7: 0.5}
 ALPHA = 0.05
 RATE = "0.7"
 RATE_P = 0.7
+RATES = (0.3, 0.5, 0.7)
+DATASETS = {
+    "cube": "CUBE",
+    "cube_nm": "CUBE-NM",
+    "cube_nonuniform_costs": "CUBE-NUC",
+    "heart_disease": "Heart Disease",
+    "actg": "ACTG175",
+    "diabetes": "Diabetes",
+    "nhanes_mortality": "NHANES",
+    "miniboone": "MiniBooNE",
+}
+MECHANISM_APPROACHES = (
+    "zero_fill",
+    "mean_fill",
+    "knn_fill",
+    "mice_fill",
+    "mice_label_fill",
+    "pvae_label_conditioned",
+)
 
 
 def _metric(dataset: str) -> str:
@@ -467,8 +486,8 @@ Damage at $p = 0.5$ & Syn. / Real & Mean Damage & PVAE & MICE, Label-Conditioned
 
 def mechanism_table(scores: pd.DataFrame, instances: pd.DataFrame) -> None:
     datasets = frozenset(scores["dataset"].unique())
-    rows = []
-    for mechanism, label in MECHANISMS.items():
+    columns = []
+    for mechanism in MECHANISMS:
         selected = _combinations(scores, datasets, mechanism)
         signs = [
             _significance(instances, d, m, mechanism) for d, m in selected
@@ -476,31 +495,158 @@ def mechanism_table(scores: pd.DataFrame, instances: pd.DataFrame) -> None:
         selected = [
             c for c, s in zip(selected, signs, strict=True) if s is not None
         ]
-        signs = [s for s in signs if s is not None]
-        recovered = [
-            _recovered(scores, scores, selected, strategy, mechanism)
-            for strategy in ("pvae_label_conditioned", "mice_label_fill")
-        ]
-        rows.append(
-            f"{label} & "
-            + " & ".join(_fmt(v) if v is not None else "--" for v in recovered)
-            + " & "
-            + " & ".join(f"${signs.count(v)}$" for v in (1, -1, 0))
-            + r" \\"
+        recovered = {
+            strategy: _recovered(scores, scores, selected, strategy, mechanism)
+            for strategy in MECHANISM_APPROACHES
+        }
+        columns.append((recovered, [s for s in signs if s is not None]))
+    rows = [
+        f"{APPROACHES[strategy]} & "
+        + " & ".join(
+            "--" if recovered[strategy] is None else _fmt(recovered[strategy])
+            for recovered, _ in columns
         )
+        + r" \\"
+        for strategy in MECHANISM_APPROACHES
+    ]
+    rows.append(r"\midrule")
+    rows += [
+        f"PVAE {label} & "
+        + " & ".join(f"${signs.count(sign)}$" for _, signs in columns)
+        + r" \\"
+        for label, sign in (("Better", 1), ("Worse", -1), ("n.s.", 0))
+    ]
     _write(
         "mechanism_recovery.tex",
         r"""\begin{table}[H]
 \centering
-\caption{Generative restoration against restricted training at $p = 0.7$ over all $72$ method--dataset combinations: fraction of the damage recovered, pooled over combinations, and number of combinations where the PVAE is significantly better, significantly worse, or not significantly different (paired $t$-test over five splits, $\alpha = 0.05$, uncorrected).}
+\caption{Fraction of the damage recovered by each restoration at $p = 0.7$ with the predictor trained on complete data, pooled over all $72$ method--dataset combinations (top), and number of combinations where the label-conditioned PVAE is significantly better, significantly worse, or not significantly different from restricted training (bottom; paired $t$-test over five splits, $\alpha = 0.05$, uncorrected).}
 \label{tab:mechanism-recovery}
 {\footnotesize
-\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+& """
+        + " & ".join(MECHANISMS.values())
+        + r""" \\
+\midrule
+"""
+        + "\n".join(rows)
+        + r"""
+\bottomrule
+\end{tabular}
+}
+\end{table}
+""",
+    )
+
+
+def variants_table(scores: pd.DataFrame) -> None:
+    """Datasets where aliasing scores above filtering, per setting."""
+    treatments = ("restricted", "pvae_label_conditioned")
+    datasets = sorted(scores["dataset"].unique())
+    rows = []
+    totals = dict.fromkeys(
+        [(name, t) for name in VARIANT_PAIRS for t in treatments], 0
+    )
+    for mechanism, label in MECHANISMS.items():
+        for index, p in enumerate(RATES):
+            entries = []
+            for name, (aliasing, filtering) in VARIANT_PAIRS.items():
+                for treatment in treatments:
+                    count = sum(
+                        _cell(scores, d, aliasing, mechanism, p)[treatment]
+                        > _cell(scores, d, filtering, mechanism, p)[treatment]
+                        for d in datasets
+                    )
+                    totals[name, treatment] += count
+                    entries.append(f"${count}$")
+            rows.append(
+                f"{label if index == 0 else ''} & ${p}$ & "
+                + " & ".join(entries)
+                + r" \\"
+            )
+        rows.append(r"\midrule")
+    n = len(datasets) * len(MECHANISMS) * len(RATES)
+    rows.append(
+        f"Total (of ${n}$) & & "
+        + " & ".join(f"${count}$" for count in totals.values())
+        + r" \\"
+    )
+    _write(
+        "aliasing_filtering.tex",
+        r"""\begin{table}[H]
+\centering
+\caption{Number of datasets, out of eight, where the aliasing variant $(s)$ scores above the filtering variant $(s,m)$, per missingness mechanism and rate, with the predictor trained on complete data. Restored denotes generative restoration with the PVAE.}
+\label{tab:aliasing-filtering}
+{\footnotesize
+\begin{tabular}{llcccccc}
+\toprule
+& & """
+        + " & ".join(
+            rf"\multicolumn{{2}}{{c}}{{{name}}}" for name in VARIANT_PAIRS
+        )
+        + r""" \\
+\cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8}
+Mechanism & $p$ & """
+        + " & ".join(["Restricted & Restored"] * len(VARIANT_PAIRS))
+        + r""" \\
+\midrule
+"""
+        + "\n".join(rows)
+        + r"""
+\bottomrule
+\end{tabular}
+}
+\end{table}
+""",
+    )
+
+
+def split_table(scores: pd.DataFrame, incomplete: pd.DataFrame) -> None:
+    """Split the damage into the predictor's part and the policy's part."""
+    rows = []
+    groups = [(DATASETS[d], [d]) for d in DATASETS]
+    groups += [
+        ("Synthetic", [d for d in DATASETS if d in SYNTHETIC]),
+        ("Real-World", [d for d in DATASETS if d not in SYNTHETIC]),
+    ]
+    for label, datasets in groups:
+        values = []
+        for dataset in datasets:
+            for method in METHODS:
+                cell = _cell(incomplete, dataset, method, "mcar", RATE_P)
+                if "true_completion" not in cell:
+                    print(f"split table: no complete-data policy on {dataset}")
+                    return
+                complete = _complete(scores, dataset, method)
+                values.append(
+                    [
+                        complete - cell["restricted"],
+                        complete - cell["true_completion"],
+                        cell["true_completion"] - cell["restricted"],
+                        cell["mice_label_fill"] - cell["restricted"],
+                        cell["pvae_label_conditioned"] - cell["restricted"],
+                    ]
+                )
+        if label == "Synthetic":
+            rows.append(r"\midrule")
+        rows.append(
+            f"{label} & "
+            + " & ".join(_fmt(float(v), 3) for v in np.mean(values, axis=0))
+            + r" \\"
+        )
+    _write(
+        "damage_split.tex",
+        r"""\begin{table}[H]
+\centering
+\caption{Missingness damage under MCAR at $p = 0.7$ with the predictor trained on the incomplete training data, averaged over methods, split into the part of the predictor (complete-data training with the complete-data predictor minus the same with the incomplete-data predictor) and the part of the policy (the latter minus restricted training), and the gain of restoration over restricted training.}
+\label{tab:damage-split}
+{\footnotesize
 \begin{tabular}{lccccc}
 \toprule
-& \multicolumn{2}{c}{Recovered ($\uparrow$)} & \multicolumn{3}{c}{PVAE} \\
-\cmidrule(lr){2-3} \cmidrule(lr){4-6}
-Mechanism & PVAE & MICE, Label-Conditioned & Better & Worse & n.s. \\
+& \multicolumn{3}{c}{Damage} & \multicolumn{2}{c}{Gain} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-6}
+Dataset & Total & Predictor & Policy & MICE, Label-Conditioned & PVAE \\
 \midrule
 """
         + "\n".join(rows)
@@ -625,7 +771,7 @@ def _trained(scores: pd.DataFrame) -> dict[str, pd.DataFrame]:
     incomplete = _existing(
         [
             f"restricted_predictor_{kind}_{g}"
-            for kind in ("fills", "models")
+            for kind in ("complete", "fills", "models")
             for g in GROUP_NAMES
         ]
     )
@@ -649,12 +795,15 @@ def main() -> None:
         SUMMARY_ROOT / arguments.namespace / "instance_metrics.csv"
     )
     damage_groups_table(scores, paper, instances)
+    trained = _trained(scores)
     approaches_table(
         scores,
-        _trained(scores),
+        trained,
         _quality(SUMMARY_ROOT / "imputation_quality.csv"),
     )
     mechanism_table(scores, instances)
+    variants_table(paper)
+    split_table(scores, trained["incomplete"])
     size_table()
 
 

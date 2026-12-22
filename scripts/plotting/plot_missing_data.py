@@ -41,8 +41,8 @@ SUBPLOT_TITLE_FONT_SIZE = 10
 MECHANISM_DISPLAY = {
     "mcar": "MCAR",
     "mar": "MAR",
-    "mnar_logistic": "MNAR (logistic)",
-    "mnar_self": "MNAR (self-masking)",
+    "mnar_logistic": "MNAR (Logistic)",
+    "mnar_self": "MNAR (Self-Masking)",
     "native": "Native",
 }
 MECHANISM_ORDER = list(MECHANISM_DISPLAY)

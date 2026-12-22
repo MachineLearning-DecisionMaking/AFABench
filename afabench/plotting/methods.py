@@ -201,7 +201,7 @@ INDUCED_MECHANISMS = ("mcar", "mar", "mnar_logistic", "mnar_self")
 MECHANISM_LABELS = {
     "mcar": "MCAR",
     "mar": "MAR",
-    "mnar_logistic": "MNAR (logistic)",
-    "mnar_self": "MNAR (self-masking)",
+    "mnar_logistic": "MNAR (Logistic)",
+    "mnar_self": "MNAR (Self-Masking)",
     "native": "Native",
 }
