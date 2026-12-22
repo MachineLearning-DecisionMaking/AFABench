@@ -87,6 +87,9 @@ def test_true_completion_reuses_the_seeded_complete_policy() -> None:
     assert module.policy_training_coordinates(
         "mnar_self", "0.7", "pvae_oracle"
     ) == ("mnar_self", "0.7", "pvae_oracle")
+    assert module.policy_training_coordinates(
+        "mcar", "0.7", "true_completion", "restricted_view"
+    ) == ("mcar", "0.7", "true_completion")
 
 
 def test_strategy_filter_selects_only_declared_cells() -> None:

@@ -598,6 +598,7 @@ EXTRA_NAMESPACES = [
     "mnar_self_induced_nonuniform",
     "mar_induced_real",
     "mnar_self_induced_real",
+    *(f"mnar_logistic_{group}" for group in GROUP_NAMES),
 ]
 
 

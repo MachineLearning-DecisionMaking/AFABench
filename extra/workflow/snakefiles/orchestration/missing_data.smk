@@ -22,7 +22,8 @@ Missing-data config keys:
     ``complete`` (default) trains it on complete data, ``view`` on the
     training data of the policy, and ``restricted_view`` on the incomplete
     training data for every policy. ``view_classifier_namespace`` reads these
-    predictors from another namespace.
+    predictors from another namespace. With ``restricted_view``, the
+    ``true_completion`` strategy trains the policy on complete data.
     Optional ``paper_artifacts`` adds the exact study, route analysis, compute
     accounting, and paper figures under ``extra/output/paper/experiments/results``.
     The exact study compares myopic and two-step policies as dimension varies;

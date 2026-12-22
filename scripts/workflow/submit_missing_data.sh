@@ -32,16 +32,21 @@ for group in core_group induced_nonuniform induced_real; do
     base="rebuttal_imputers_${group}"
     DEPENDENCIES+=("${base}:")
     for experiment in sklearn_imputers constant_fill pvae_variants mice_label \
-        multi_draw mar mnar_self view_classifier; do
+        multi_draw mar mnar_logistic mnar_self view_classifier; do
         DEPENDENCIES+=("rebuttal_${experiment}_${group}:${base}")
     done
     DEPENDENCIES+=(
         "rebuttal_view_classifier_extra_${group}:${base} rebuttal_sklearn_imputers_${group} rebuttal_mice_label_${group} rebuttal_multi_draw_${group}"
     )
     # Every policy uses the predictor of restricted training.
-    for part in fills models; do
+    for part in complete fills models; do
         DEPENDENCIES+=(
             "rebuttal_restricted_predictor_${part}_${group}:${base} rebuttal_view_classifier_${group} rebuttal_sklearn_imputers_${group} rebuttal_mice_label_${group}"
+        )
+    done
+    for mechanism in mar mnar_logistic mnar_self; do
+        DEPENDENCIES+=(
+            "rebuttal_restricted_predictor_${mechanism}_${group}:${base} rebuttal_${mechanism}_${group}"
         )
     done
 done

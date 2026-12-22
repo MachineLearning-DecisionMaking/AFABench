@@ -99,6 +99,7 @@ def policy_training_coordinates(
     mechanism: str,
     probability: str,
     strategy: str,
+    classifier_source: str = "complete",
 ) -> tuple[str, str, str]:
     """
     Return the unique training cell for a treatment's policy.
@@ -107,9 +108,10 @@ def policy_training_coordinates(
     factual source mask is inactive outside the restricted/stepwise paths.
     With the same seed and budget, it therefore trains the complete-data
     policy again. Reuse that policy while retaining separate evaluation traces
-    as an executable invariance check.
+    as an executable invariance check. A policy with another predictor is
+    trained on its own.
     """
-    if strategy == "true_completion":
+    if strategy == "true_completion" and classifier_source == "complete":
         return "none", "0.0", "complete"
     return mechanism, probability, strategy
 

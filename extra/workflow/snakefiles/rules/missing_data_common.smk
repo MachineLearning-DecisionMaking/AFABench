@@ -419,6 +419,7 @@ def trained_method_input(wildcards):
         wildcards.mechanism,
         wildcards.p,
         wildcards.strategy,
+        CLASSIFIER_SOURCE,
     )
     return trained_method(
         wildcards.dataset,
@@ -541,9 +542,9 @@ NATIVE_AUDIT_OUTPUTS = (
 )
 
 configured_strategies = ["complete", "restricted", *COMMON_STRATEGIES]
-if CLASSIFIER_SOURCE != "complete" and "true_completion" in COMMON_STRATEGIES:
+if CLASSIFIER_SOURCE == "view" and "true_completion" in COMMON_STRATEGIES:
     raise ValueError(
-        f"classifier_source '{CLASSIFIER_SOURCE}' does not support true_completion"
+        "classifier_source 'view' does not support true_completion"
     )
 for spec in METHOD_SPECS.values():
     configured_strategies.extend(spec.allowed_strategies or ())
