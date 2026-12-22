@@ -22,6 +22,8 @@ uv sync
 ```
 
 ## Missing training data study
+[![ICLR 2027](https://img.shields.io/badge/ICLR-2027-8a63c9.svg)](https://iclr.cc/Conferences/2027)
+
 ```shell
 # full study
 uv run snakemake --profile extra/workflow/profiles/config/missing_data --cores 4
