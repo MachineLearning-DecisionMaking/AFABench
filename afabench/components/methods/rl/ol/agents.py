@@ -204,7 +204,26 @@ class OLAgent(Agent):
 
     @override
     def process_batch(self, td: TensorDictBase) -> dict[str, Any]:
-        self.replay_buffer.extend(td)
+        # Keep only the keys DQNLoss reads so the replay buffer does not store
+        # or copy hidden features, labels, or unused masks on every step.
+        next_keys = (
+            "masked_features",
+            "feature_mask",
+            self.action_mask_key,
+            "reward",
+            "done",
+            "terminated",
+            "truncated",
+        )
+        rb_td = td.select(
+            "masked_features",
+            "feature_mask",
+            self.action_mask_key,
+            "action",
+            *(("next", k) for k in next_keys),
+            strict=False,
+        )
+        self.replay_buffer.extend(rb_td)
 
         # Initialize total loss dictionary
         total_loss_dict = {"loss": 0.0}

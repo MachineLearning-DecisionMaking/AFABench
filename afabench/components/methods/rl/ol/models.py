@@ -140,6 +140,21 @@ class OLPQModule(nn.Module):
 
         return class_logits, qvalues
 
+    def forward_p_only(
+        self,
+        masked_features: MaskedFeatures,
+        feature_mask: FeatureMask | None = None,
+        *,
+        mc_dropout: bool = False,
+    ) -> torch.Tensor:
+        assert masked_features.ndim == 2
+        act_last = self._maybe_concatenate(masked_features, feature_mask)
+        for f_layer in self.layers_p[:-1]:
+            act_last = self._dropout(
+                F.relu(f_layer(act_last)), mc_dropout=mc_dropout
+            )
+        return self.layers_p[-1](act_last)
+
     def forward_q_only(
         self,
         masked_features: MaskedFeatures,
@@ -225,25 +240,20 @@ class OLPQModule(nn.Module):
         feature_mask: FeatureMask | None = None,
     ) -> torch.Tensor:
         """Calculate the confidence histogram for each class given a sample."""
-        masked_features_rep = self._repeat_batch(
-            masked_features, mcdrop_samples
-        )
-        if feature_mask is not None:
-            feature_mask_rep = self._repeat_batch(feature_mask, mcdrop_samples)
-        else:
-            feature_mask_rep = None
+        x = self._maybe_concatenate(masked_features, feature_mask)
         # MC dropout is the point of this method, and the OL trainer holds the
         # model in eval mode while computing rewards, so ask for it explicitly.
-        class_logits, _qvalues = self.forward(
-            masked_features_rep, feature_mask_rep, mc_dropout=True
-        )  # class_logits.shape = (batch_size*mcdrop_samples, n_classes)
-        class_logits = class_logits.view(
+        # The first layer precedes dropout, so it is shared by all MC samples.
+        act_last = self._repeat_batch(self.layers_p[0](x), mcdrop_samples)
+        act_last = self._dropout(F.relu(act_last), mc_dropout=True)
+        for f_layer in self.layers_p[1:-1]:
+            act_last = self._dropout(
+                F.relu(f_layer(act_last)), mc_dropout=True
+            )
+        class_logits = self.layers_p[-1](act_last).view(
             masked_features.shape[0], mcdrop_samples, -1
-        )  # (batch_size, mcdrop_samples, n_classes)
-        class_probabilities = class_logits.softmax(
-            dim=-1
-        )  # (batch_size, mcdrop_samples, n_classes)
-        return class_probabilities.mean(dim=1)  # (batch_size, n_classes)
+        )
+        return class_logits.softmax(dim=-1).mean(dim=1)
 
     def predict(
         self,
@@ -317,7 +327,9 @@ class LitOLPQModule(pl.LightningModule):
         masked_features, feature_mask, _ = mask_data(
             features, p=masking_probability
         )
-        class_logits, _ = self.forward(masked_features, feature_mask)
+        class_logits = self.pq_module.forward_p_only(
+            masked_features, feature_mask
+        )
         loss = F.cross_entropy(
             class_logits,
             label,
@@ -332,7 +344,9 @@ class LitOLPQModule(pl.LightningModule):
         feature_mask: FeatureMask,
         y: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        class_logits, _ = self(masked_features, feature_mask)
+        class_logits = self.pq_module.forward_p_only(
+            masked_features, feature_mask
+        )
         loss = F.cross_entropy(
             class_logits, y, weight=self.class_weight.to(class_logits.device)
         )
@@ -402,7 +416,7 @@ class OLAFAPredictFn(AFAPredictFn):
         masked_features, feature_mask, label = flatten_afa_input(
             masked_features, feature_mask, label, feature_shape
         )
-        class_logits, _qvalues = self.pq_module.forward(
+        class_logits = self.pq_module.forward_p_only(
             masked_features, feature_mask
         )
         return class_logits.softmax(dim=-1)
@@ -441,7 +455,9 @@ class OLAFAClassifier(AFAClassifier):
             masked_features, feature_mask, label, feature_shape
         )
 
-        class_logits, _qvalues = self.pq_module(masked_features, feature_mask)
+        class_logits = self.pq_module.forward_p_only(
+            masked_features, feature_mask
+        )
         return class_logits.softmax(dim=-1).to(original_device)
 
     @override
