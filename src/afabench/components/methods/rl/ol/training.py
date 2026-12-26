@@ -22,7 +22,7 @@ from afabench.components.methods.rl.ol.reward import get_ol_reward_fn
 from afabench.core.bundle_system.torch_bundle import TorchModelBundle
 from afabench.core.types import AFAMethod
 from afabench.fit.inputs import FitInputs
-from afabench.fit.metric_logger import MetricLogger
+from afabench.fit.metric_logger import MetricLogger, NullMetricLogger
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +146,8 @@ class OLRLTrainer(RLTrainer):
             self.pretrained_model_optim.step()
             self.pretrained_model.pq_module.eval()
 
+            if isinstance(self.metric_logger, NullMetricLogger):
+                return {}
             return {"avg_class_loss": class_loss_next.mean().cpu().item()}
         return {}
 

@@ -41,7 +41,7 @@ from afabench.core.types import (
 from afabench.core.utils import get_class_frequencies
 from afabench.fit.contract import TrainingContract
 from afabench.fit.inputs import FitInputs
-from afabench.fit.metric_logger import MetricLogger
+from afabench.fit.metric_logger import MetricLogger, NullMetricLogger
 from afabench.fit.smoke_test import SMOKE_TEST_N_BATCHES, limit
 
 log = logging.getLogger(__name__)
@@ -215,19 +215,27 @@ class RLTrainer(ABC):
         else:
             eval_dict_to_log = {}
 
-        self.metric_logger.log(train_dict_to_log | eval_dict_to_log)
+        if train_dict_to_log or eval_dict_to_log:
+            self.metric_logger.log(train_dict_to_log | eval_dict_to_log)
 
     def _train_step(
         self, td: TensorDictBase, batch_idx: int
     ) -> dict[str, Any]:
+        log_metrics = not isinstance(self.metric_logger, NullMetricLogger)
+
         # Environment specific logging
-        train_env_batch_info = self.train_env.get_batch_info(td)
+        train_env_batch_info = (
+            self.train_env.get_batch_info(td) if log_metrics else {}
+        )
 
         # Learning happens here
         agent_process_batch_info = self.agent.process_batch(td)
 
         # Some methods do stuff like joint training, do that here
         post_process_info = self._post_process_batch(td, batch_idx=batch_idx)
+
+        if not log_metrics:
+            return {}
 
         train_dict_to_log = self._get_train_dict_to_log(
             td=td,
