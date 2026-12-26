@@ -186,7 +186,7 @@ class DIMETrainingObjective(TrainingObjective):
             # Value network loss.
             delta = loss_without_next_feature - loss_with_next_feature.detach()
             value_network_loss = nn.functional.mse_loss(
-                pred_cmi[torch.arange(len(x)), actions], delta
+                pred_cmi.gather(1, actions.unsqueeze(1)).squeeze(1), delta
             )
 
             # Calculate gradients.
