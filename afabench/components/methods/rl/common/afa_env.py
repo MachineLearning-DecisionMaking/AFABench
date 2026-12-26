@@ -249,14 +249,15 @@ class AFAEnv(EnvBase):
         initial_masked_features = features.clone()
         initial_masked_features[~initial_feature_mask] = 0.0
 
+        device = tensordict.device or self.device
         allowed_action_mask = torch.ones(
             tensordict.batch_size + torch.Size((self.n_selections + 1,)),
             dtype=torch.bool,
-            device=tensordict.device,
+            device=device,
         )
         if selection_availability is not None:
             allowed_action_mask[:, 1:] = selection_availability.to(
-                device=tensordict.device,
+                device=device,
                 dtype=torch.bool,
             )
 
@@ -267,13 +268,13 @@ class AFAEnv(EnvBase):
                     tensordict.batch_size
                     + torch.Size((self.n_selections + 1,)),
                     dtype=torch.bool,
-                    device=tensordict.device,
+                    device=device,
                 ),
                 "allowed_action_mask": allowed_action_mask,
                 "performed_selection_mask": torch.zeros(
                     tensordict.batch_size + torch.Size((self.n_selections,)),
                     dtype=torch.bool,
-                    device=tensordict.device,
+                    device=device,
                 ),
                 "masked_features": initial_masked_features,
                 "features": features,
@@ -282,11 +283,11 @@ class AFAEnv(EnvBase):
                 "accumulated_cost": torch.zeros(
                     tensordict.batch_size,
                     dtype=torch.float32,
-                    device=tensordict.device,
+                    device=device,
                 ),
             },
             batch_size=tensordict.batch_size,
-            device=tensordict.device,
+            device=device,
         )
 
         # If stop action is not allowed, disable it in the action mask
@@ -301,25 +302,26 @@ class AFAEnv(EnvBase):
 
     @override
     def _step(self, tensordict: TensorDictBase) -> TensorDictBase:
-        batch_numel = tensordict.batch_size.numel()
-        batch_indices = torch.arange(batch_numel, device=tensordict.device)
         action = cast("torch.Tensor", tensordict.get("action"))
 
-        # Acquire new features from unmasker if we don't choose the stop action
+        # Unmask the full batch and blend with the old mask where action == 0
+        # so there is no dynamic boolean indexing or GPU->CPU host sync.
         no_stop_mask = action != 0
-        new_feature_mask_no_stop = self.unmask_fn(
-            masked_features=tensordict["masked_features"][no_stop_mask],
-            feature_mask=tensordict["feature_mask"][no_stop_mask],
-            features=tensordict["features"][no_stop_mask],
-            afa_selection=(action - 1)[no_stop_mask].unsqueeze(-1),
-            selection_mask=tensordict["performed_selection_mask"][
-                no_stop_mask
-            ],
-            label=tensordict["label"][no_stop_mask],
+        selection = (action - 1).clamp(min=0)
+        unmasked = self.unmask_fn(
+            masked_features=tensordict["masked_features"],
+            feature_mask=tensordict["feature_mask"],
+            features=tensordict["features"],
+            afa_selection=selection.unsqueeze(-1),
+            selection_mask=tensordict["performed_selection_mask"],
+            label=tensordict["label"],
             feature_shape=self.feature_shape,
         )
-        new_feature_mask = tensordict["feature_mask"].clone()
-        new_feature_mask[no_stop_mask] = new_feature_mask_no_stop
+        new_feature_mask = torch.where(
+            no_stop_mask.view(-1, *[1] * len(self.feature_shape)),
+            unmasked,
+            tensordict["feature_mask"],
+        )
 
         new_features = restore_acquired_features(
             tensordict["features"],
@@ -328,31 +330,31 @@ class AFAEnv(EnvBase):
             tensordict["source_availability"],
             self.feature_restoration_fn,
         )
-        new_masked_features = new_features.clone()
-        new_masked_features[~new_feature_mask] = 0.0
+        new_masked_features = torch.where(new_feature_mask, new_features, 0.0)
 
         # Add up costs
-        new_accumulated_cost = tensordict["accumulated_cost"].clone()
-        new_accumulated_cost[no_stop_mask] += self.selection_costs[
-            (action - 1)[no_stop_mask]
-        ]
+        new_accumulated_cost = tensordict["accumulated_cost"] + torch.where(
+            no_stop_mask, self.selection_costs[selection], 0.0
+        )
 
-        # Update masks
-        new_performed_action_mask = tensordict["performed_action_mask"].clone()
-        new_performed_action_mask[batch_indices, action] = True
-        new_allowed_action_mask = tensordict["allowed_action_mask"].clone()
-        new_performed_selection_mask = tensordict[
-            "performed_selection_mask"
-        ].clone()
-
-        # For non-stop actions, update selection mask and disable that action
-        if no_stop_mask.any():
-            non_stop_indices = batch_indices[no_stop_mask]
-            selections = action[no_stop_mask] - 1
-            new_performed_selection_mask[non_stop_indices, selections] = True
-            new_allowed_action_mask[non_stop_indices, action[no_stop_mask]] = (
-                False
-            )
+        # Update masks without host syncs
+        act_idx = action.unsqueeze(-1)
+        sel_idx = selection.unsqueeze(-1)
+        no_stop_col = no_stop_mask.unsqueeze(-1)
+        performed_act = cast(
+            "torch.Tensor", tensordict["performed_action_mask"]
+        )
+        new_performed_action_mask = performed_act.scatter(-1, act_idx, True)
+        performed_sel = cast(
+            "torch.Tensor", tensordict["performed_selection_mask"]
+        )
+        new_performed_selection_mask = performed_sel.scatter(
+            -1, sel_idx, performed_sel.gather(-1, sel_idx) | no_stop_col
+        )
+        allowed = cast("torch.Tensor", tensordict["allowed_action_mask"])
+        new_allowed_action_mask = allowed.scatter(
+            -1, act_idx, allowed.gather(-1, act_idx) & ~no_stop_col
+        )
 
         # If stop action is not allowed, ensure it stays disabled
         if not self.allow_stop_action:
@@ -361,9 +363,8 @@ class AFAEnv(EnvBase):
         # Done if we **exceed** the hard budget, have chosen all the actions, choose to stop (action 0),
         # or all selection actions are exhausted
         # Check if all selection actions (actions 1 through n_selections) are disabled
-        selection_actions_available = cast(
-            "torch.Tensor",
-            new_allowed_action_mask[:, 1:].any(dim=-1),
+        selection_actions_available = new_allowed_action_mask[:, 1:].any(
+            dim=-1
         )
         done = (
             ((new_accumulated_cost > self.hard_budget).unsqueeze(-1))
@@ -401,6 +402,7 @@ class AFAEnv(EnvBase):
                 "accumulated_cost": new_accumulated_cost,
             },
             batch_size=tensordict.batch_size,
+            device=tensordict.device or self.device,
         )
         return r
 

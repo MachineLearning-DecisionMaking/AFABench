@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 import wandb
 from rl_helpers import dict_with_prefix
-from tensordict import TensorDictBase
+from tensordict import TensorDict, TensorDictBase
 from torchrl.collectors import Collector
 from torchrl.envs import ExplorationType, set_exploration_type
 from tqdm import tqdm
@@ -262,7 +262,68 @@ class RLTrainer(ABC):
     @abstractmethod
     def _get_agent(self) -> Agent: ...
 
+    def _collect_direct_batch(
+        self,
+        policy: Any,  # noqa: ANN401
+        state: TensorDictBase,
+        steps_per_batch: int,
+    ) -> tuple[TensorDictBase, TensorDictBase]:
+        rollout: list[TensorDictBase] = []
+        with torch.no_grad():
+            for _ in range(steps_per_batch):
+                td_in = policy(state.copy())
+                nxt = self.train_env._step(td_in)  # noqa: SLF001
+                done = cast("torch.Tensor", nxt["done"])
+                nxt["terminated"] = done
+                td_in["next"] = nxt
+                rollout.append(td_in)
+
+                state_next = nxt.exclude("reward", "done", "terminated")
+                if done.any():
+                    reset_in = state_next.copy()
+                    reset_in["_reset"] = done
+                    reset_td = self.train_env._reset(reset_in)  # noqa: SLF001
+                    done_1d = done.squeeze(-1)
+                    state = TensorDict(
+                        {
+                            k: torch.where(
+                                done_1d.view(-1, *[1] * (v.ndim - 1)),
+                                reset_td[k],
+                                v,
+                            )
+                            for k, v in state_next.items()
+                        },
+                        batch_size=state_next.batch_size,
+                        device=self.device,
+                    )
+                else:
+                    state = state_next
+            batch_td = cast(
+                "TensorDictBase",
+                torch.stack(cast("Any", rollout), dim=1),
+            )
+        return batch_td, state
+
     def train(self, cfg: AFARLTrainingLoopConfig) -> None:
+        if (
+            cfg.frames_per_batch >= self.n_agents
+            and cfg.frames_per_batch % self.n_agents == 0
+        ):
+            steps_per_batch = cfg.frames_per_batch // self.n_agents
+            policy = self.agent.get_exploratory_policy()
+            state: TensorDictBase = self.train_env._reset(None)  # noqa: SLF001
+            for batch_idx in tqdm(
+                range(cfg.n_batches),
+                total=cfg.n_batches,
+                desc="Training agent...",
+                disable=not sys.stderr.isatty(),
+            ):
+                td, state = self._collect_direct_batch(
+                    policy, state, steps_per_batch
+                )
+                self._process_collected_batch(td, batch_idx, cfg)
+            return
+
         collector = Collector(
             self.train_env,
             self.agent.get_exploratory_policy(),
@@ -280,16 +341,12 @@ class RLTrainer(ABC):
         ):
             self._single_collector_step(collector, td, batch_idx, cfg)
 
-    def _single_collector_step(
+    def _process_collected_batch(
         self,
-        collector: Collector,
         td: TensorDictBase,
         batch_idx: int,
         cfg: AFARLTrainingLoopConfig,
     ) -> None:
-        # In case we have multiple different devices
-        collector.update_policy_weights_()
-
         train_dict_to_log = self._train_step(td, batch_idx=batch_idx)
 
         if self._should_evaluate_at_batch(
@@ -303,7 +360,19 @@ class RLTrainer(ABC):
         else:
             eval_dict_to_log = {}
 
-        self.log_fn(train_dict_to_log | eval_dict_to_log)
+        if train_dict_to_log or eval_dict_to_log:
+            self.log_fn(train_dict_to_log | eval_dict_to_log)
+
+    def _single_collector_step(
+        self,
+        collector: Collector,
+        td: TensorDictBase,
+        batch_idx: int,
+        cfg: AFARLTrainingLoopConfig,
+    ) -> None:
+        # In case we have multiple different devices
+        collector.update_policy_weights_()
+        self._process_collected_batch(td, batch_idx, cfg)
 
     def _train_step(
         self, td: TensorDictBase, batch_idx: int
