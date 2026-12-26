@@ -199,8 +199,8 @@ class PartialVAE(nn.Module):
         assert isinstance(encoding, Tensor)
 
         mu = encoding[..., : encoding.shape[1] // 2]
-        logvar = encoding[..., encoding.shape[1] // 2 :]
-        std = torch.exp(0.5 * logvar.clamp_max(20.0))
+        logvar = encoding[..., encoding.shape[1] // 2 :].clamp_max(20.0)
+        std = torch.exp(0.5 * logvar)
         noise = torch.randn(
             std.shape,
             dtype=std.dtype,

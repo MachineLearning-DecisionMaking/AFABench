@@ -68,7 +68,7 @@ def test_unique_identity_lookup_preserves_pointnet_update(
         )
 
 
-def test_partial_vae_bounds_sampling_variance() -> None:
+def test_partial_vae_bounds_posterior_variance() -> None:
     model = PartialVAE(
         pointnet=PointNet(
             identity_size=1,
@@ -93,5 +93,5 @@ def test_partial_vae_bounds_sampling_variance() -> None:
         torch.ones((2, 1)), torch.ones((2, 1), dtype=torch.bool), generator
     )
 
-    torch.testing.assert_close(logvar, torch.full_like(logvar, 100.0))
+    torch.testing.assert_close(logvar, torch.full_like(logvar, 20.0))
     torch.testing.assert_close(sampled, expected)
