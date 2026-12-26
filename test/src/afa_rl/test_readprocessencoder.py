@@ -134,3 +134,29 @@ def test_jafa_embedder_matches_per_instance_loop() -> None:
 
     assert torch.allclose(embedding, torch.stack(expected), atol=1e-6)
     assert torch.equal(embedding[1], encoder.empty_set_vector)
+
+
+def test_jafa_embedder_direct_masked_matches_indexed() -> None:
+    torch.manual_seed(0)
+    for n_features in (12, 80):
+        encoder = ReadProcessEncoder(
+            set_element_size=n_features + 1,
+            output_size=6,
+            reading_block_cells=(16,),
+            writing_block_cells=(16,),
+            memory_size=8,
+            processing_steps=3,
+        )
+        encoder.eval()
+        with torch.no_grad():
+            encoder.empty_set_vector.copy_(torch.linspace(-1.0, 1.0, 6))
+        embedder = JAFAEmbedder(encoder)
+        feature_mask = torch.rand(5, n_features) < 0.3
+        feature_mask[0] = False
+        masked_features = torch.randn(5, n_features) * feature_mask
+
+        direct = encoder.forward_masked(masked_features, feature_mask)
+        embedded = embedder(masked_features, feature_mask)
+
+        assert torch.allclose(direct, embedded, atol=1e-6)
+        assert torch.equal(direct[0], encoder.empty_set_vector)
