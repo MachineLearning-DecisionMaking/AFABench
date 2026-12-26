@@ -103,7 +103,7 @@ class GDFSTrainingObjective(TrainingObjective):
         self._best_val: Tensor | None = None
         self._best_zerotemp_selector: nn.Module | None = None
         self._best_zerotemp_classifier: nn.Module | None = None
-        self._epoch_train_loss: float = 0.0
+        self._epoch_train_loss: Tensor | None = None
         self._n_train_batches: int = 0
         self._pred_list: list[Tensor] = []
         self._hard_pred_list: list[Tensor] = []
@@ -131,7 +131,14 @@ class GDFSTrainingObjective(TrainingObjective):
 
     @override
     def start_epoch(self) -> None:
-        self._epoch_train_loss = 0.0
+        loss_dtype = (
+            torch.float32
+            if self.context.device.type == "mps"
+            else torch.float64
+        )
+        self._epoch_train_loss = torch.zeros(
+            (), device=self.context.device, dtype=loss_dtype
+        )
         self._n_train_batches = 0
         self._pred_list = []
         self._hard_pred_list = []
@@ -162,6 +169,13 @@ class GDFSTrainingObjective(TrainingObjective):
         m_feat = episode.feature_mask
         m_sel = episode.selection_mask
 
+        epoch_train_loss = self._epoch_train_loss
+        assert epoch_train_loss is not None
+        # Tabular MLPs are small enough to run one backward pass per batch;
+        # image backbones free activations after each step to avoid OOM.
+        batch_backward = x.dim() == 2
+        step_losses: list[Tensor] = []
+
         for _ in range(settings.selections_per_episode):
             # Evaluate selector model.
             x_masked = apply_model_mask(context.mask_layer, x, m_feat)
@@ -180,23 +194,29 @@ class GDFSTrainingObjective(TrainingObjective):
 
             # Calculate loss.
             loss = settings.loss_fn(pred, y)
-            (loss / settings.selections_per_episode).backward()
-            self._epoch_train_loss += loss.item()
+            if batch_backward:
+                step_losses.append(loss)
+            else:
+                (loss / settings.selections_per_episode).backward()
+            epoch_train_loss += loss.detach().to(dtype=epoch_train_loss.dtype)
 
-            # Update mask, ensure no repeats.
-            dist = self.selector_layer(logits_cost - 1e6 * m_sel, 1e-6)
-            afa_selection = torch.argmax(dist, dim=1, keepdim=True).to(
-                torch.long
-            )
-            m_sel = torch.max(m_sel, make_onehot(dist))
-            m_feat = context.unmasker.unmask(
-                masked_features=x_masked,
-                feature_mask=m_feat.bool(),
-                features=x,
-                afa_selection=afa_selection,
-                selection_mask=m_sel,
-                feature_shape=context.feature_shape,
-            ).to(dtype=x.dtype)
+            # Update mask without building an unused autograd graph.
+            with torch.no_grad():
+                dist = self.selector_layer(logits_cost - 1e6 * m_sel, 1e-6)
+                afa_selection = torch.argmax(dist, dim=1, keepdim=True).to(
+                    torch.long
+                )
+                m_sel = torch.max(m_sel, make_onehot(dist))
+                m_feat = context.unmasker.unmask(
+                    masked_features=x_masked,
+                    feature_mask=m_feat.bool(),
+                    features=x,
+                    afa_selection=afa_selection,
+                    selection_mask=m_sel,
+                    feature_shape=context.feature_shape,
+                ).to(dtype=x.dtype)
+        if batch_backward:
+            torch.stack(step_losses).mean().backward()
         self._n_train_batches += 1
 
     @override
@@ -256,7 +276,8 @@ class GDFSTrainingObjective(TrainingObjective):
         y = torch.cat(self._label_list, 0)
         val_loss = context.val_loss_fn(pred, y)
         val_hard_loss = context.val_loss_fn(hard_pred, y)
-        avg_train = self._epoch_train_loss / (
+        assert self._epoch_train_loss is not None
+        avg_train = self._epoch_train_loss.item() / (
             self._n_train_batches * context.settings.selections_per_episode
         )
 
