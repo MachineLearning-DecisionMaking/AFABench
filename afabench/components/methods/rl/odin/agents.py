@@ -316,9 +316,9 @@ class ODINAgent(Agent):
 
         # Perform multiple epochs of training
         for _ in range(self.cfg.num_epochs):
-            td_copy = td.clone()
+            td_step = td.clone() if self.cfg.num_epochs > 1 else td
             self.optimizer.zero_grad()
-            loss_td: TensorDictBase = self.loss_tdmodule(td_copy)
+            loss_td: TensorDictBase = self.loss_tdmodule(td_step)
             loss_tensor: Tensor = sum(
                 (loss_td[k] for k in self.loss_keys),
                 torch.tensor(0.0, device=td.device),

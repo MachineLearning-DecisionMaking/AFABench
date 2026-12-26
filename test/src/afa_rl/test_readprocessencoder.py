@@ -3,6 +3,7 @@
 import torch
 
 from afabench.components.methods.rl.jafa.models import (
+    JAFAEmbedder,
     ReadProcessEncoder,
 )
 
@@ -76,3 +77,47 @@ def test_ignores_padding_and_represents_empty_sets() -> None:
 
     assert torch.allclose(output, changed_output)
     assert torch.equal(output[1], encoder.empty_set_vector)
+
+
+def test_jafa_embedder_matches_per_instance_onehot_reference() -> None:
+    torch.manual_seed(0)
+    for n_features in (8, 80):
+        encoder = ReadProcessEncoder(
+            set_element_size=n_features + 1,
+            output_size=4,
+            reading_block_cells=(12,),
+            writing_block_cells=(12,),
+            memory_size=6,
+            processing_steps=3,
+        )
+        encoder.eval()
+        with torch.no_grad():
+            encoder.empty_set_vector.copy_(torch.linspace(-1.0, 1.0, 4))
+        embedder = JAFAEmbedder(encoder)
+        feature_mask = torch.rand(4, n_features) < 0.35
+        feature_mask[0] = False
+        masked_features = torch.randn(4, n_features) * feature_mask
+
+        expected = []
+        for features, mask in zip(masked_features, feature_mask, strict=True):
+            obs_idx = mask.nonzero(as_tuple=True)[0]
+            if len(obs_idx) == 0:
+                expected.append(encoder.empty_set_vector)
+                continue
+            elements = torch.cat(
+                (
+                    features[obs_idx].unsqueeze(-1),
+                    torch.eye(n_features)[obs_idx],
+                ),
+                dim=-1,
+            )
+            expected.append(
+                encoder(
+                    elements.unsqueeze(0),
+                    torch.tensor([len(obs_idx)]),
+                ).squeeze(0)
+            )
+
+        actual = embedder(masked_features, feature_mask)
+        assert torch.allclose(actual, torch.stack(expected), atol=1e-6)
+        assert torch.equal(actual[0], encoder.empty_set_vector)

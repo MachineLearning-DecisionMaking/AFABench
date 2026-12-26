@@ -25,6 +25,21 @@ def remove_module_prefix(state_dict: dict[str, Any]):  # noqa: ANN201
     return {k.replace("module.", ""): v for k, v in state_dict.items()}
 
 
+def observed_indices(
+    feature_mask: FeatureMask, *, shuffle: bool = True
+) -> tuple[Integer[Tensor, "batch k"], Integer[Tensor, "batch"]]:  # noqa: F821
+    """Return observed feature indices first (shuffled if `shuffle`), truncated to the largest set in the batch, and the set sizes."""
+    lengths = feature_mask.sum(dim=-1)
+    k = max(int(lengths.max()), 1)
+    order = torch.arange(
+        feature_mask.shape[-1], device=feature_mask.device, dtype=torch.float32
+    ).expand_as(feature_mask)
+    if shuffle:
+        order = torch.rand_like(order)
+    keys = torch.where(feature_mask.bool(), order, order + 2 * order.shape[-1])
+    return keys.argsort(dim=-1)[:, :k], lengths
+
+
 def get_feature_set(
     masked_features: torch.Tensor, feature_mask: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:

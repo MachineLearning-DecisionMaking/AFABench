@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Self, final, override
+from typing import Self, cast, final, override
 
 import lightning as pl
 import torch
@@ -9,9 +9,8 @@ from torch import Tensor, nn
 from torchrl.modules import MLP
 
 from afabench.components.methods.rl.common.utils import (
-    get_feature_set,
     mask_data,
-    shuffle_feature_set,
+    observed_indices,
 )
 from afabench.components.methods.rl.jafa.custom_types import (
     Embedder,
@@ -99,63 +98,74 @@ class ReadProcessEncoder(nn.Module):
             f"Expected lengths to have shape (batch_size,), instead got {lengths.shape}"
         )
 
-        batch_size, set_size, _ = input_set.shape
-        nonempty_set_mask = (lengths > 0).unsqueeze(-1)
-
         # Read: Map each set elements to a memory vector
-        memories = self.reading_block(
-            input_set
-        )  # (batch_size, set_size, memory_size)
-        valid = torch.arange(set_size, device=input_set.device).unsqueeze(
+        return self.process(self.reading_block(input_set), lengths)
+
+    def forward_indexed(
+        self, values: Tensor, indices: Tensor, lengths: Tensor
+    ) -> Tensor:
+        """Forward pass for sets of [value, onehot(index)] elements, without materializing the one-hot vectors."""
+        first, *rest = self.reading_block.children()
+        first = cast("nn.Linear", first)
+        memories = (
+            values.unsqueeze(-1) * first.weight[:, 0]
+            + F.embedding(indices, first.weight[:, 1:].T)
+            + first.bias
+        )
+        for layer in rest:
+            memories = layer(memories)
+        return self.process(memories, lengths)
+
+    def forward_masked(
+        self, masked_features: MaskedFeatures, feature_mask: FeatureMask
+    ) -> Tensor:
+        """Forward pass over all features masked directly, avoiding host syncs and sorting."""
+        first, *rest = self.reading_block.children()
+        first = cast("nn.Linear", first)
+        memories = (
+            masked_features.unsqueeze(-1) * first.weight[:, 0]
+            + first.weight[:, 1:].T
+            + first.bias
+        )
+        for layer in rest:
+            memories = layer(memories)
+        mask = feature_mask.bool()
+        nonempty = mask.any(dim=-1, keepdim=True)
+        return self._attend(memories, mask | ~nonempty, nonempty)
+
+    def process(self, memories: Tensor, lengths: Tensor) -> Tensor:
+        """Attend over (batch_size, set_size, memory_size) memories, of which the first `lengths` are valid."""
+        set_size = memories.shape[1]
+        nonempty = (lengths > 0).unsqueeze(-1)
+        valid = torch.arange(set_size, device=memories.device).unsqueeze(
             0
         ) < lengths.unsqueeze(1)
-        valid = valid | ~nonempty_set_mask
+        return self._attend(memories, valid | ~nonempty, nonempty)
 
-        # Initialize lstm state
-        q_t = torch.zeros(
-            batch_size, self.memory_size, device=input_set.device
-        )
-        c_t = torch.zeros(
-            batch_size, self.memory_size, device=input_set.device
-        )
-        # Initial input
-        r_t = torch.zeros(
-            batch_size, self.memory_size, device=input_set.device
-        )
+    def _attend(
+        self, memories: Tensor, valid: Tensor, nonempty: Tensor
+    ) -> Tensor:
+        batch_size = memories.shape[0]
+        q_t = torch.zeros(batch_size, self.memory_size, device=memories.device)
+        c_t = torch.zeros(batch_size, self.memory_size, device=memories.device)
+        r_t = torch.zeros(batch_size, self.memory_size, device=memories.device)
 
-        # Process: Iteratively refine state with attention over memories
         for _ in range(self.processing_steps):
-            # LSTM update
-            q_t, c_t = self.process_lstm(
-                r_t, (q_t, c_t)
-            )  # q_t: (batch_size, memory_size)
-
-            # Attention between each memory vector and all memories, even the invalid ones, to produce logits
-            e_t = torch.bmm(memories, q_t.unsqueeze(-1)).squeeze(
-                -1
-            )  # (batch_size, set_size)
-
-            # Mask padding elements
+            q_t, c_t = self.process_lstm(r_t, (q_t, c_t))
+            e_t = torch.bmm(memories, q_t.unsqueeze(-1)).squeeze(-1)
             e_t.masked_fill_(~valid, float("-inf"))
+            a_t = torch.softmax(e_t, dim=-1)
+            r_t = torch.bmm(a_t.unsqueeze(1), memories).squeeze(1)
 
-            # Compute attention weights
-            a_t = torch.softmax(e_t, dim=-1)  # (batch_size, set_size)
-
-            # Read from memory with attention
-            r_t = torch.bmm(a_t.unsqueeze(1), memories).squeeze(
-                1
-            )  # (batch_size, memory_size)
-
-        # Write: Transform final state to output
-        output = self.write_block(
-            torch.cat((q_t, r_t), dim=1)
-        )  # (batch_size, output_size)
-
+        output = self.write_block(torch.cat((q_t, r_t), dim=1))
         return torch.where(
-            nonempty_set_mask,
+            nonempty,
             output,
             self.empty_set_vector.expand_as(output),
         )
+
+
+_DIRECT_MASKED_MAX_FEATURES = 64
 
 
 @final
@@ -177,14 +187,11 @@ class JAFAEmbedder(Embedder):
         assert masked_features.dim() == 2, (
             "masked_features and feature_mask must have 2 dimensions (batch_size, n_features)"
         )
-        feature_set, lengths = get_feature_set(
-            masked_features, feature_mask
-        )  # (batch_size, n_features, state_size)
-
-        # Shuffling set should improve training
-        feature_set = shuffle_feature_set(feature_set, lengths)
-
-        return self.encoder(feature_set, lengths)
+        if masked_features.shape[-1] <= _DIRECT_MASKED_MAX_FEATURES:
+            return self.encoder.forward_masked(masked_features, feature_mask)
+        indices, lengths = observed_indices(feature_mask, shuffle=False)
+        values = masked_features.gather(-1, indices)
+        return self.encoder.forward_indexed(values, indices, lengths)
 
 
 @final
