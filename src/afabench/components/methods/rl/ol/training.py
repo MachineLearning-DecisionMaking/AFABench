@@ -133,7 +133,7 @@ class OLRLTrainer(RLTrainer):
             flat_feature_mask = flat_feature_mask.flatten(end_dim=-2)
             flat_label = td["next", "label"].flatten(end_dim=-2)
 
-            logits_next, _qvalues = self.pretrained_model.pq_module.forward(
+            logits_next = self.pretrained_model.pq_module.forward_p_only(
                 flat_masked_features, flat_feature_mask
             )
             class_loss_next = F.cross_entropy(
