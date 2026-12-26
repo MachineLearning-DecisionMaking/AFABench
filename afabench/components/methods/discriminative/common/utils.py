@@ -4,7 +4,7 @@ from typing import cast, override
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.distributions import Categorical, RelaxedOneHotCategorical
+from torch.distributions import Categorical
 
 from afabench.components.initializers.config import InitializerConfig
 from afabench.components.initializers.utils import (
@@ -25,10 +25,11 @@ from afabench.core.utils import get_class_frequencies
 
 def restore_parameters(model: nn.Module, best_model: nn.Module) -> None:
     """Move parameters from best model to current model."""
-    for param, best_param in zip(
-        model.parameters(), best_model.parameters(), strict=False
-    ):
-        param.data = best_param
+    with torch.no_grad():
+        for param, best_param in zip(
+            model.parameters(), best_model.parameters(), strict=False
+        ):
+            param.copy_(best_param)
 
 
 def make_onehot(x: torch.Tensor) -> torch.Tensor:
@@ -47,7 +48,7 @@ def get_entropy(pred: torch.Tensor) -> torch.Tensor:
 def ind_to_onehot(inds: torch.Tensor, n: int) -> torch.Tensor:
     """Convert index to one-hot encoding."""
     onehot = torch.zeros(len(inds), n, dtype=torch.float32, device=inds.device)
-    onehot[torch.arange(len(inds)), inds] = 1
+    onehot.scatter_(1, inds.unsqueeze(1), 1)
     return onehot
 
 
@@ -223,6 +224,11 @@ class MaskLayer2d(nn.Module):
         return out
 
 
+def sample_gumbel(logits: torch.Tensor) -> torch.Tensor:
+    """Draw i.i.d. standard Gumbel(0, 1) noise matching `logits`."""
+    return -torch.empty_like(logits).exponential_().clamp_min_(1e-20).log()
+
+
 class ConcreteSelector(nn.Module):
     """Output layer for selector models."""
 
@@ -234,13 +240,11 @@ class ConcreteSelector(nn.Module):
     def forward(
         self,
         logits: torch.Tensor,
-        temp: float,
+        temp: float | torch.Tensor,
         deterministic: bool = False,
     ) -> torch.Tensor:
         if deterministic:
             return torch.softmax(logits / (self.gamma * temp), dim=-1)
-        temperature = logits.new_tensor(temp)
-        dist = RelaxedOneHotCategorical(
-            temperature, logits=logits / self.gamma, validate_args=False
+        return torch.softmax(
+            (logits / self.gamma + sample_gumbel(logits)) / temp, dim=-1
         )
-        return dist.rsample()

@@ -1,6 +1,6 @@
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Self, override
@@ -24,9 +24,9 @@ from afabench.components.methods.discriminative.common.utils import (
     MaskLayer2d,
     get_entropy,
     ind_to_onehot,
-    make_onehot,
     patch_soft_to_feature_soft,
     restore_parameters,
+    sample_gumbel,
 )
 from afabench.components.methods.rl.common.custom_types import (
     AFAFeatureRestorationFn,
@@ -47,6 +47,7 @@ from afabench.core.types import (
     SelectionMask,
 )
 from afabench.missing_values.stepwise import restore_acquired_features
+from afabench.training.tensor_batches import TensorBatchDataset
 
 log = logging.getLogger(__name__)
 
@@ -146,6 +147,78 @@ def _unmask_available_rows(
     new_feature_mask = flat_feature_mask | selected_features
     new_feature_mask = new_feature_mask.reshape_as(feature_mask)
     return new_feature_mask.to(dtype=feature_mask.dtype)
+
+
+def _preload_tabular_loader(
+    loader: DataLoader[Any],
+    *,
+    unmasker: AFAUnmasker,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Move a tabular TensorBatchDataset onto `device` once to avoid CPU DataLoader churn."""
+    dataset = loader.dataset
+    if not isinstance(dataset, TensorBatchDataset):
+        return None
+    tensors = dataset.tensors
+    if tensors[0].dim() != 2:
+        return None
+    features = tensors[0].to(device)
+    raw_labels = tensors[1].to(device)
+    labels = (
+        raw_labels.argmax(dim=-1).long()
+        if raw_labels.ndim >= 2
+        else raw_labels.long()
+    )
+    if len(tensors) == 4:
+        source_availability = tensors[2].to(device).bool()
+        feature_availability = tensors[3].to(device).bool()
+    else:
+        source_availability = torch.ones_like(features, dtype=torch.bool)
+        feature_availability = source_availability
+    selection_availability = (
+        unmasker.feature_availability_to_selection_availability(
+            feature_availability
+        )
+    )
+    return features, labels, source_availability, selection_availability
+
+
+def _iter_training_batches(
+    loader: DataLoader[Any],
+    preloaded: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
+    | None,
+    *,
+    unmasker: AFAUnmasker,
+    device: torch.device,
+    shuffle: bool,
+    batch_size: int,
+    drop_last: bool,
+) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Yield `(x, y_indices, source_avail, selection_avail)` on `device`."""
+    if preloaded is not None:
+        tx, ty, tsrc, tsel = preloaded
+        n = tx.shape[0]
+        limit = (n // batch_size) * batch_size if drop_last else n
+        perm = torch.randperm(n, device=device) if shuffle else None
+        for start in range(0, limit, batch_size):
+            if perm is not None:
+                idx = perm[start : start + batch_size]
+                yield tx[idx], ty[idx], tsrc[idx], tsel[idx]
+            else:
+                sl = slice(start, start + batch_size)
+                yield tx[sl], ty[sl], tsrc[sl], tsel[sl]
+        return
+
+    for batch in loader:
+        x, y_batch, src_avail, sel_avail = _unpack_training_batch(
+            batch, unmasker=unmasker, device=device
+        )
+        y = (
+            y_batch.argmax(dim=-1).long()
+            if y_batch.ndim >= 2
+            else y_batch.long()
+        )
+        yield x, y, src_avail, sel_avail
 
 
 def _feature_selection_ids(
@@ -284,6 +357,115 @@ class GreedyDynamicSelection(nn.Module):
         )
         log_cost = torch.log(selection_costs)
 
+        # Preload tabular TensorBatchDatasets onto device once so epochs slice
+        # directly on GPU instead of streaming through a CPU DataLoader.
+        train_preloaded = _preload_tabular_loader(
+            train_loader, unmasker=unmasker, device=device
+        )
+        val_preloaded = _preload_tabular_loader(
+            val_loader, unmasker=unmasker, device=device
+        )
+        train_bs = train_loader.batch_size or 128
+        train_drop_last = bool(getattr(train_loader, "drop_last", False))
+        is_direct_tabular = (
+            isinstance(unmasker, DirectUnmasker) and len(feature_shape) == 1
+        )
+        selector_gamma = getattr(selector_layer, "gamma", 0.2)
+        grouped_tabular = isinstance(
+            unmasker, (CubeNMUnmasker, GroupedFeatureUnmasker)
+        )
+
+        def _gdfs_step_unmask(
+            m_feat: torch.Tensor,
+            m_sel: torch.Tensor,
+            sel_idx: torch.Tensor,
+            has_available: torch.Tensor,
+            x: torch.Tensor,
+            x_masked: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            m_sel = m_sel.scatter(1, sel_idx, 1.0)
+            if is_direct_tabular:
+                m_feat = m_feat.scatter(
+                    1,
+                    sel_idx,
+                    torch.where(
+                        has_available.unsqueeze(1),
+                        1.0,
+                        m_feat.gather(1, sel_idx),
+                    ),
+                )
+            else:
+                m_feat = _unmask_available_rows(
+                    unmasker=unmasker,
+                    masked_features=x_masked,
+                    feature_mask=m_feat,
+                    features=x,
+                    selection=sel_idx,
+                    selection_mask=m_sel,
+                    has_available=has_available,
+                    feature_shape=feature_shape,
+                    feature_selection_ids=feature_selection_ids,
+                ).to(dtype=x.dtype)
+            return m_feat, m_sel
+
+        def _gdfs_episode_loss(
+            x: torch.Tensor,
+            y: torch.Tensor,
+            m_feat: torch.Tensor,
+            m_sel: torch.Tensor,
+            temp_t: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            batch_backward = x.dim() == 2
+            step_losses: list[torch.Tensor] = []
+            loss_sum = torch.zeros((), device=x.device, dtype=x.dtype)
+            for _ in range(max_features):
+                x_masked = _apply_model_mask(mask_layer, x, m_feat)
+                logits = selector(x_masked).flatten(1)
+                logits_cost = logits - log_cost - 1e6 * m_sel
+                has_available = (~m_sel.bool()).any(dim=1)
+
+                soft = selector_layer(
+                    logits_cost, temp_t
+                ) * has_available.unsqueeze(1)
+                if x.dim() == 4:
+                    soft_feat = patch_soft_to_feature_soft(soft, x)
+                elif grouped_tabular:
+                    assert feature_selection_ids is not None
+                    soft_feat = soft[:, feature_selection_ids]
+                else:
+                    soft_feat = soft
+                m_soft_feat = torch.maximum(m_feat, soft_feat)
+
+                x_masked_soft = _apply_model_mask(mask_layer, x, m_soft_feat)
+                loss = loss_fn(predictor(x_masked_soft), y)
+                if batch_backward:
+                    step_losses.append(loss)
+                else:
+                    (loss / max_features).backward()
+                loss_sum = loss_sum + loss.detach()
+
+                with torch.no_grad():
+                    sel_idx = (
+                        logits_cost / selector_gamma
+                        + sample_gumbel(logits_cost)
+                    ).argmax(dim=1, keepdim=True)
+                    m_feat, m_sel = _gdfs_step_unmask(
+                        m_feat, m_sel, sel_idx, has_available, x, x_masked_soft
+                    )
+
+            if batch_backward:
+                stacked = torch.stack(step_losses)
+                return stacked.mean(), stacked.detach().sum()
+            return loss_sum, loss_sum
+
+        run_episode: Any = _gdfs_episode_loss
+        if (
+            train_preloaded is not None
+            and device.type == "cuda"
+            and len(train_loader) >= 4
+        ):
+            run_episode = torch.compile(_gdfs_episode_loss)
+
         # For tracking best models with zero temperature.
         best_val = None
         best_zerotemp_selector = None
@@ -292,6 +474,7 @@ class GreedyDynamicSelection(nn.Module):
         # Train separately with each temperature.
         total_epochs = 0
         for temp in np.geomspace(start_temp, end_temp, temp_steps):
+            temp_t = torch.tensor(temp, device=device, dtype=x0.dtype)
             if verbose:
                 log.info(
                     "%s temperature start | temperature=%.4g",
@@ -319,196 +502,111 @@ class GreedyDynamicSelection(nn.Module):
             epoch = 0
 
             for epoch in range(nepochs):
-                # Switch models to training mode.
                 selector.train()
                 predictor.train()
-                # Accumulated on device and read back once per epoch. The
-                # inner loop runs once per feature per batch, and a `.item()`
-                # there is a full sync each time. float64 so the sum matches
-                # the Python-float accumulation this replaces exactly, since
-                # `avg_train` drives early stopping.
-                epoch_train_loss = torch.zeros(
-                    (), device=device, dtype=torch.float64
+                loss_dtype = (
+                    torch.float32 if device.type == "mps" else torch.float64
                 )
-                for batch in train_loader:
-                    # Move to device.
-                    (
-                        x,
-                        y_batch,
-                        _source_availability,
-                        selection_availability,
-                    ) = _unpack_training_batch(
-                        batch,
-                        unmasker=unmasker,
-                        device=device,
-                    )
-                    y = self._to_class_indices(y_batch).to(device)
+                epoch_train_loss = torch.zeros(
+                    (), device=device, dtype=loss_dtype
+                )
+                n_train_batches = 0
 
+                for x, y, _src, sel_avail in _iter_training_batches(
+                    train_loader,
+                    train_preloaded,
+                    unmasker=unmasker,
+                    device=device,
+                    shuffle=True,
+                    batch_size=train_bs,
+                    drop_last=train_drop_last,
+                ):
                     m_feat, m_sel = _initial_training_masks(
                         features=x,
                         labels=y,
                         feature_shape=feature_shape,
                         initializer=initializer,
-                        selection_availability=selection_availability,
+                        selection_availability=sel_avail,
                     )
-
-                    selector.zero_grad()
-                    predictor.zero_grad()
-
-                    for _ in range(max_features):
-                        # Evaluate selector model.
-                        # x_masked = mask_layer(x, m_feat)
-                        x_masked = _apply_model_mask(mask_layer, x, m_feat)
-                        logits = selector(x_masked).flatten(1)
-                        # since not a probability, do exp(logits)/cost <-> logits / log_cost
-                        logits_cost = logits - log_cost - 1e6 * m_sel
-                        has_available = (~m_sel.bool()).any(dim=1)
-
-                        # Get selections.
-                        # soft = selector_layer(logits, temp)
-                        soft = selector_layer(logits_cost, temp)
-                        soft = soft * has_available.unsqueeze(1)
-                        if len(x.shape) == 4:
-                            soft_feat = patch_soft_to_feature_soft(soft, x)
-                        elif isinstance(
-                            unmasker,
-                            (CubeNMUnmasker, GroupedFeatureUnmasker),
-                        ):
-                            assert feature_selection_ids is not None
-                            soft_feat = soft[:, feature_selection_ids]
-                        else:
-                            soft_feat = soft
-                        m_soft_feat = torch.maximum(m_feat, soft_feat)
-
-                        # Evaluate predictor model.
-                        x_masked = _apply_model_mask(
-                            mask_layer, x, m_soft_feat
-                        )
-                        pred = predictor(x_masked)
-
-                        # Calculate loss.
-                        loss = loss_fn(pred, y)
-                        (loss / max_features).backward()
-                        epoch_train_loss += loss.detach().double()
-
-                        # Update mask, ensure no repeats.
-                        dist = selector_layer(logits_cost, 1e-6)
-                        dist = dist * has_available.unsqueeze(1)
-                        sel_idx = torch.argmax(dist, dim=1, keepdim=True)
-                        # Zero-based indexing for unmaskers
-                        afa_selection = sel_idx.to(torch.long)
-                        m_sel = torch.max(
-                            m_sel,
-                            make_onehot(dist),
-                        )
-                        m_feat = _unmask_available_rows(
-                            unmasker=unmasker,
-                            masked_features=x_masked,
-                            feature_mask=m_feat,
-                            features=x,
-                            selection=afa_selection,
-                            selection_mask=m_sel,
-                            has_available=has_available,
-                            feature_shape=feature_shape,
-                            feature_selection_ids=feature_selection_ids,
-                        ).to(dtype=x.dtype)
-
-                    # Take gradient step.
+                    selector.zero_grad(set_to_none=True)
+                    predictor.zero_grad(set_to_none=True)
+                    loss_mean, loss_sum = run_episode(
+                        x, y, m_feat, m_sel, temp_t
+                    )
+                    if x.dim() == 2:
+                        loss_mean.backward()
+                    epoch_train_loss += loss_sum.to(dtype=loss_dtype)
                     opt.step()
+                    n_train_batches += 1
 
                 avg_train = epoch_train_loss.item() / (
-                    len(train_loader) * max_features
+                    max(n_train_batches, 1) * max_features
                 )
 
                 # Calculate validation loss.
                 selector.eval()
                 predictor.eval()
                 with torch.no_grad():
-                    # For mean loss.
                     pred_list = []
                     hard_pred_list = []
                     label_list = []
 
-                    for batch in val_loader:
-                        # Move to device.
-                        (
-                            x,
-                            y_batch,
-                            _source_availability,
-                            selection_availability,
-                        ) = _unpack_training_batch(
-                            batch,
-                            unmasker=unmasker,
-                            device=device,
-                        )
-                        y = self._to_class_indices(y_batch).to(device)
-
+                    for x, y, _src, sel_avail in _iter_training_batches(
+                        val_loader,
+                        val_preloaded,
+                        unmasker=unmasker,
+                        device=device,
+                        shuffle=False,
+                        batch_size=4096,
+                        drop_last=False,
+                    ):
                         m_feat, m_sel = _initial_training_masks(
                             features=x,
                             labels=y,
                             feature_shape=feature_shape,
                             initializer=initializer,
-                            selection_availability=selection_availability,
+                            selection_availability=sel_avail,
                         )
                         hard_x_masked = _apply_model_mask(
                             mask_layer, x, m_feat
                         )
 
                         for _ in range(max_features):
-                            # Evaluate selector model.
                             logits = selector(hard_x_masked).flatten(1)
-                            logits_cost = logits - log_cost
-                            logits_cost = logits_cost - 1e6 * m_sel
+                            logits_cost = logits - log_cost - 1e6 * m_sel
                             has_available = (~m_sel.bool()).any(dim=1)
 
-                            # Get selections, ensure no repeats.
-                            # logits = logits - 1e6 * m
-                            if argmax:
-                                soft = selector_layer(
-                                    logits_cost, temp, deterministic=True
-                                )
-                            else:
-                                soft = selector_layer(logits_cost, temp)
-                            soft = soft * has_available.unsqueeze(1)
-                            if len(x.shape) == 4:
+                            soft = selector_layer(
+                                logits_cost, temp, deterministic=argmax
+                            ) * has_available.unsqueeze(1)
+                            if x.dim() == 4:
                                 soft_feat = patch_soft_to_feature_soft(soft, x)
-                            elif isinstance(
-                                unmasker,
-                                (CubeNMUnmasker, GroupedFeatureUnmasker),
-                            ):
+                            elif grouped_tabular:
                                 assert feature_selection_ids is not None
                                 soft_feat = soft[:, feature_selection_ids]
                             else:
                                 soft_feat = soft
                             m_soft_feat = torch.maximum(m_feat, soft_feat)
-                            m_sel = torch.max(m_sel, make_onehot(soft))
                             sel_idx = torch.argmax(soft, dim=1, keepdim=True)
-                            afa_selection = sel_idx.to(torch.long)
-                            m_feat = _unmask_available_rows(
-                                unmasker=unmasker,
-                                masked_features=hard_x_masked,
-                                feature_mask=m_feat,
-                                features=x,
-                                selection=afa_selection,
-                                selection_mask=m_sel,
-                                has_available=has_available,
-                                feature_shape=feature_shape,
-                                feature_selection_ids=feature_selection_ids,
-                            ).to(dtype=x.dtype)
+                            m_feat, m_sel = _gdfs_step_unmask(
+                                m_feat,
+                                m_sel,
+                                sel_idx,
+                                has_available,
+                                x,
+                                hard_x_masked,
+                            )
 
-                            # Evaluate predictor with soft sample.
                             x_masked = _apply_model_mask(
                                 mask_layer, x, m_soft_feat
                             )
                             pred = predictor(x_masked)
 
-                            # Evaluate predictor with hard sample.
                             hard_x_masked = _apply_model_mask(
                                 mask_layer, x, m_feat
                             )
                             hard_pred = predictor(hard_x_masked)
 
-                            # Append predictions and labels.
                             pred_list.append(pred)
                             hard_pred_list.append(hard_pred)
                             label_list.append(y)
@@ -1000,6 +1098,12 @@ class CMIEstimator(nn.Module):
             min_lr=min_lr,
         )
 
+        train_preloaded = _preload_tabular_loader(
+            train_loader, unmasker=unmasker, device=device
+        )
+        train_bs = train_loader.batch_size or 128
+        train_drop_last = bool(getattr(train_loader, "drop_last", False))
+
         # For tracking best models and early stopping.
         best_value_network = deepcopy(value_network)
         best_predictor = deepcopy(predictor)
@@ -1014,20 +1118,26 @@ class CMIEstimator(nn.Module):
             pred_losses = []
             total_loss = 0
 
-            for batch in train_loader:
-                # Move to device.
-                x, y_batch, source_availability, selection_availability = (
-                    _unpack_training_batch(
-                        batch,
-                        unmasker=unmasker,
-                        device=device,
-                    )
+            for (
+                batch_x,
+                y,
+                source_availability,
+                batch_sel_avail,
+            ) in _iter_training_batches(
+                train_loader,
+                train_preloaded,
+                unmasker=unmasker,
+                device=device,
+                shuffle=True,
+                batch_size=train_bs,
+                drop_last=train_drop_last,
+            ):
+                x = batch_x
+                selection_availability = (
+                    torch.ones_like(batch_sel_avail)
+                    if train_feature_restoration_fn is not None
+                    else batch_sel_avail
                 )
-                if train_feature_restoration_fn is not None:
-                    selection_availability = torch.ones_like(
-                        selection_availability
-                    )
-                y = self._to_class_indices(y_batch).to(device)
 
                 m_feat, m_sel = _initial_training_masks(
                     features=x,
@@ -1130,10 +1240,7 @@ class CMIEstimator(nn.Module):
                         - loss_with_next_feature.detach()
                     )
                     squared_error = torch.square(
-                        pred_cmi[
-                            torch.arange(len(x), device=device),
-                            actions,
-                        ]
+                        pred_cmi.gather(1, actions.unsqueeze(1)).squeeze(1)
                         - delta
                     )
                     squared_error *= has_available
