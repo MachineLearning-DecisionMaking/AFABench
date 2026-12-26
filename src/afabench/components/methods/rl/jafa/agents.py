@@ -220,9 +220,9 @@ class JAFAAgent(Agent):
         td_errors = []
 
         for _ in range(self.cfg.num_epochs):
-            td_copy = td.clone()
+            td_step = td.clone() if self.cfg.num_epochs > 1 else td
             self.optimizer.zero_grad()
-            loss_td: TensorDictBase = self.loss_tdmodule(td_copy)
+            loss_td: TensorDictBase = self.loss_tdmodule(td_step)
             loss_tensor: Tensor = loss_td["loss"]
             loss_tensor.backward()
             nn.utils.clip_grad_norm_(
@@ -234,7 +234,7 @@ class JAFAAgent(Agent):
             if self.target_net_updater is not None:
                 self.target_net_updater.step()
 
-            td_errors.append(td_copy["td_error"])
+            td_errors.append(td_step["td_error"])
 
             # Accumulate losses
             total_loss_dict["loss"] += loss_td["loss"].item()
