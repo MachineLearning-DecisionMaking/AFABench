@@ -22,7 +22,7 @@ from afabench.components.methods.rl.jafa.reward import get_jafa_reward_fn
 from afabench.core.bundle_system.torch_bundle import TorchModelBundle
 from afabench.core.types import AFAMethod
 from afabench.fit.inputs import FitInputs
-from afabench.fit.metric_logger import MetricLogger
+from afabench.fit.metric_logger import MetricLogger, NullMetricLogger
 
 log = logging.getLogger(__name__)
 
@@ -155,6 +155,8 @@ class JAFARLTrainer(RLTrainer):
             self.pretrained_model_optim.step()
             self.pretrained_model.eval()
 
+            if isinstance(self.metric_logger, NullMetricLogger):
+                return {}
             return {"avg_class_loss": class_loss_next.mean().cpu().item()}
         return {}
 
