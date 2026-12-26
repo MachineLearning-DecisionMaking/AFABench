@@ -33,9 +33,9 @@ def restore_parameters(model: nn.Module, best_model: nn.Module) -> None:
 
 def make_onehot(x: torch.Tensor) -> torch.Tensor:
     """Make an approximately one-hot vector one-hot."""
-    argmax = torch.argmax(x, dim=1)
+    argmax = torch.argmax(x, dim=1, keepdim=True)
     onehot = torch.zeros(x.shape, dtype=x.dtype, device=x.device)
-    onehot[torch.arange(len(x)), argmax] = 1
+    onehot.scatter_(1, argmax, 1)
     return onehot
 
 
@@ -47,7 +47,7 @@ def get_entropy(pred: torch.Tensor) -> torch.Tensor:
 def ind_to_onehot(inds: torch.Tensor, n: int) -> torch.Tensor:
     """Convert index to one-hot encoding."""
     onehot = torch.zeros(len(inds), n, dtype=torch.float32, device=inds.device)
-    onehot[torch.arange(len(inds)), inds] = 1
+    onehot.scatter_(1, inds.unsqueeze(1), 1)
     return onehot
 
 
