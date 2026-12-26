@@ -1101,8 +1101,148 @@ class CMIEstimator(nn.Module):
         train_preloaded = _preload_tabular_loader(
             train_loader, unmasker=unmasker, device=device
         )
+        val_preloaded = _preload_tabular_loader(
+            val_loader, unmasker=unmasker, device=device
+        )
         train_bs = train_loader.batch_size or 128
         train_drop_last = bool(getattr(train_loader, "drop_last", False))
+        is_direct_tabular = (
+            isinstance(unmasker, DirectUnmasker) and len(feature_shape) == 1
+        )
+
+        def _dime_episode_loss(
+            x: torch.Tensor,
+            y: torch.Tensor,
+            m_feat: torch.Tensor,
+            m_sel: torch.Tensor,
+            source_availability: torch.Tensor,
+            eps_t: torch.Tensor,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            value_network_loss_total = torch.zeros((), device=x.device)
+            step_losses: list[torch.Tensor] = []
+
+            x_masked = _apply_model_mask(mask_layer, x, m_feat)
+            pred_without_next_feature = predictor(x_masked)
+            loss_without_next_feature = loss_fn(pred_without_next_feature, y)
+            pred_loss = loss_without_next_feature.mean()
+            pred_loss_total = pred_loss.detach()
+
+            step_losses.append(pred_loss)
+            pred_without_next_feature = pred_without_next_feature.detach()
+            loss_without_next_feature = loss_without_next_feature.detach()
+
+            for _ in range(max_features):
+                x_masked = _apply_model_mask(mask_layer, x, m_feat)
+                if cmi_scaling == "bounded":
+                    entropy = get_entropy(pred_without_next_feature).unsqueeze(
+                        1
+                    )
+                    pred_cmi = value_network(x_masked).sigmoid() * entropy
+                elif cmi_scaling == "positive":
+                    pred_cmi = torch.nn.functional.softplus(
+                        value_network(x_masked)
+                    )
+                else:
+                    pred_cmi = value_network(x_masked)
+
+                with torch.no_grad():
+                    available = ~m_sel.bool()
+                    has_available = available.any(dim=1)
+                    has_available_col = has_available.unsqueeze(1)
+                    scores = (pred_cmi / selection_costs).masked_fill(
+                        ~available, -torch.inf
+                    )
+                    best = torch.argmax(scores, dim=1)
+                    random_scores = torch.rand_like(pred_cmi).masked_fill(
+                        ~available, -1.0
+                    )
+                    random = torch.argmax(random_scores, dim=1)
+                    exploit = (torch.rand(len(x), device=x.device) > eps_t).to(
+                        dtype=torch.long
+                    )
+                    actions = exploit * best + (1 - exploit) * random
+                    afa_selection = actions.unsqueeze(1)
+                    m_sel = m_sel.scatter(
+                        1,
+                        afa_selection,
+                        torch.where(
+                            has_available_col,
+                            1.0,
+                            m_sel.gather(1, afa_selection),
+                        ),
+                    )
+                    previous_feature_mask = m_feat
+                    if is_direct_tabular:
+                        m_feat = m_feat.scatter(
+                            1,
+                            afa_selection,
+                            torch.where(
+                                has_available_col,
+                                1.0,
+                                m_feat.gather(1, afa_selection),
+                            ),
+                        )
+                    else:
+                        m_feat = _unmask_available_rows(
+                            unmasker=unmasker,
+                            masked_features=x_masked,
+                            feature_mask=m_feat,
+                            features=x,
+                            selection=afa_selection,
+                            selection_mask=m_sel,
+                            has_available=has_available,
+                            feature_shape=feature_shape,
+                            feature_selection_ids=feature_selection_ids,
+                        )
+                    x = restore_acquired_features(
+                        x,
+                        previous_feature_mask.bool(),
+                        m_feat.bool(),
+                        source_availability,
+                        train_feature_restoration_fn,
+                    )
+
+                x_masked = _apply_model_mask(self.mask_layer, x, m_feat)
+                pred_with_next_feature = predictor(x_masked)
+                loss_with_next_feature = loss_fn(pred_with_next_feature, y)
+
+                delta = (
+                    loss_without_next_feature - loss_with_next_feature.detach()
+                )
+                squared_error = torch.square(
+                    pred_cmi.gather(1, afa_selection).squeeze(1) - delta
+                )
+                squared_error *= has_available
+                value_network_loss = squared_error.sum() / (
+                    has_available.sum().clamp_min(1)
+                )
+
+                step_losses.append(
+                    value_network_loss + loss_with_next_feature.mean()
+                )
+                value_network_loss_total = (
+                    value_network_loss_total + value_network_loss.detach()
+                )
+                pred_loss_total = (
+                    pred_loss_total + loss_with_next_feature.mean().detach()
+                )
+                loss_without_next_feature = loss_with_next_feature.detach()
+                pred_without_next_feature = pred_with_next_feature.detach()
+
+            return (
+                torch.stack(step_losses).mean(),
+                value_network_loss_total / max_features,
+                pred_loss_total / (max_features + 1),
+            )
+
+        run_dime_episode: Any = _dime_episode_loss
+        if (
+            train_preloaded is not None
+            and train_feature_restoration_fn is None
+            and device.type == "cuda"
+            and len(train_loader) >= 4
+        ):
+            run_dime_episode = torch.compile(_dime_episode_loss)
 
         # For tracking best models and early stopping.
         best_value_network = deepcopy(value_network)
@@ -1116,7 +1256,7 @@ class CMIEstimator(nn.Module):
             predictor.train()
             value_losses = []
             pred_losses = []
-            total_loss = 0
+            eps_t = torch.tensor(eps, device=device)
 
             for (
                 batch_x,
@@ -1155,120 +1295,14 @@ class CMIEstimator(nn.Module):
                 )
 
                 opt.zero_grad(set_to_none=True)
-                value_network_loss_total = 0
-                pred_loss_total = 0
-                step_losses: list[torch.Tensor] = []
-
-                # Predictor loss with initial features.
-                x_masked = _apply_model_mask(mask_layer, x, m_feat)
-                pred_without_next_feature = predictor(x_masked)
-                loss_without_next_feature = loss_fn(
-                    pred_without_next_feature, y
+                loss_mean, v_loss, p_loss = run_dime_episode(
+                    x, y, m_feat, m_sel, source_availability, eps_t
                 )
-                pred_loss = loss_without_next_feature.mean()
-                pred_loss_total += pred_loss.detach()
-
-                step_losses.append(pred_loss)
-                pred_without_next_feature = pred_without_next_feature.detach()
-                loss_without_next_feature = loss_without_next_feature.detach()
-
-                for _ in range(max_features):
-                    # Estimate CMI using value network.
-                    x_masked = _apply_model_mask(mask_layer, x, m_feat)
-                    if cmi_scaling == "bounded":
-                        entropy = get_entropy(
-                            pred_without_next_feature
-                        ).unsqueeze(1)
-                        pred_cmi = value_network(x_masked).sigmoid() * entropy
-                    elif cmi_scaling == "positive":
-                        pred_cmi = torch.nn.functional.softplus(
-                            value_network(x_masked)
-                        )
-                    else:
-                        pred_cmi = value_network(x_masked)
-
-                    available = ~m_sel.bool()
-                    has_available = available.any(dim=1)
-                    scores = (pred_cmi / selection_costs).masked_fill(
-                        ~available,
-                        -torch.inf,
-                    )
-                    best = torch.argmax(scores, dim=1)
-                    random_scores = torch.rand_like(pred_cmi).masked_fill(
-                        ~available,
-                        -1.0,
-                    )
-                    random = torch.argmax(random_scores, dim=1)
-                    exploit = (torch.rand(len(x), device=x.device) > eps).int()
-                    actions = exploit * best + (1 - exploit) * random
-                    afa_selection = actions.to(torch.long)
-                    afa_selection = afa_selection.unsqueeze(1)
-                    performed = ind_to_onehot(actions, n_selections)
-                    performed *= has_available.unsqueeze(1)
-                    m_sel = torch.max(
-                        m_sel,
-                        performed,
-                    )
-
-                    # Predictor loss.
-                    previous_feature_mask = m_feat
-                    m_feat = _unmask_available_rows(
-                        unmasker=unmasker,
-                        masked_features=x_masked,
-                        feature_mask=m_feat,
-                        features=x,
-                        selection=afa_selection,
-                        selection_mask=m_sel,
-                        has_available=has_available,
-                        feature_shape=feature_shape,
-                        feature_selection_ids=feature_selection_ids,
-                    )
-                    x = restore_acquired_features(
-                        x,
-                        previous_feature_mask.bool(),
-                        m_feat.bool(),
-                        source_availability,
-                        train_feature_restoration_fn,
-                    )
-                    x_masked = _apply_model_mask(self.mask_layer, x, m_feat)
-                    pred_with_next_feature = predictor(x_masked)
-                    loss_with_next_feature = loss_fn(pred_with_next_feature, y)
-
-                    # Value network loss.
-                    delta = (
-                        loss_without_next_feature
-                        - loss_with_next_feature.detach()
-                    )
-                    squared_error = torch.square(
-                        pred_cmi.gather(1, actions.unsqueeze(1)).squeeze(1)
-                        - delta
-                    )
-                    squared_error *= has_available
-                    value_network_loss = squared_error.sum() / (
-                        has_available.sum().clamp_min(1)
-                    )
-
-                    # Calculate gradients.
-                    total_loss = torch.mean(value_network_loss) + torch.mean(
-                        loss_with_next_feature
-                    )
-                    step_losses.append(total_loss)
-
-                    # Updates.
-                    value_network_loss_total += value_network_loss.detach()
-                    pred_loss_total += loss_with_next_feature.mean().detach()
-                    loss_without_next_feature = loss_with_next_feature.detach()
-                    pred_without_next_feature = pred_with_next_feature.detach()
-
-                # Each acquisition state contributes independently because the
-                # prediction used by the next state is detached above. Build
-                # their mean once, then traverse autograd once per optimizer
-                # update instead of once per acquisition.
-                torch.stack(step_losses).mean().backward()
+                loss_mean.backward()
                 opt.step()
 
-                value_losses.append(value_network_loss_total / max_features)
-                pred_losses.append(pred_loss_total / (max_features + 1))
+                value_losses.append(v_loss)
+                pred_losses.append(p_loss)
 
             train_value_loss = torch.stack(value_losses).mean()
             train_pred_loss = torch.stack(pred_losses).mean()
@@ -1280,23 +1314,26 @@ class CMIEstimator(nn.Module):
             val_targets = []
 
             with torch.no_grad():
-                for batch in val_loader:
-                    # Move to device.
-                    (
-                        x,
-                        y_batch,
-                        source_availability,
-                        selection_availability,
-                    ) = _unpack_training_batch(
-                        batch,
-                        unmasker=unmasker,
-                        device=device,
+                for (
+                    val_x,
+                    y,
+                    source_availability,
+                    val_sel_avail,
+                ) in _iter_training_batches(
+                    val_loader,
+                    val_preloaded,
+                    unmasker=unmasker,
+                    device=device,
+                    shuffle=False,
+                    batch_size=4096,
+                    drop_last=False,
+                ):
+                    x = val_x
+                    selection_availability = (
+                        torch.ones_like(val_sel_avail)
+                        if val_feature_restoration_fn is not None
+                        else val_sel_avail
                     )
-                    if val_feature_restoration_fn is not None:
-                        selection_availability = torch.ones_like(
-                            selection_availability
-                        )
-                    y = self._to_class_indices(y_batch).to(device)
 
                     # Setup.
                     m_feat, m_sel = _initial_training_masks(
